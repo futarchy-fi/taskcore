@@ -11,6 +11,7 @@ interface SidecarConfig {
   workspaceSessionsDir: string;
   runtimeFile: string;
   modelHealthFile: string;
+  reliabilityFile: string;
   telegramDirectoryFile: string;
   telegramAllowlistFile: string;
   telegramPairingFile: string;
@@ -150,6 +151,7 @@ interface CacheEntry {
 
 const SESSION_LIST_TTL_MS = 30_000;
 const INCIDENT_STATS_TTL_MS = 60_000;
+const RELIABILITY_TTL_MS = 30_000;
 const COMMS_TTL_MS = 30_000;
 const MAX_SESSIONS_PER_AGENT = 100;
 
@@ -186,6 +188,8 @@ function loadConfig(): SidecarConfig {
       process.env["RUNTIME_FILE"] ?? `${workspaceDir}/data/task-dashboard/executor_runtime.json`,
     modelHealthFile:
       process.env["MODEL_HEALTH_FILE"] ?? `${workspaceDir}/data/task-dashboard/model_health.json`,
+    reliabilityFile:
+      process.env["RELIABILITY_FILE"] ?? `${workspaceDir}/data/task-dashboard/reliability.json`,
     telegramDirectoryFile:
       process.env["TELEGRAM_DIRECTORY"] ?? `${workspaceDir}/data/telegram-directory.json`,
     telegramAllowlistFile:
@@ -257,6 +261,22 @@ function withCache<T>(key: string, ttlMs: number, compute: () => T): T {
 
 function parseRequestUrl(rawUrl: string): URL {
   return new URL(rawUrl, "http://127.0.0.1");
+}
+
+function normalizePathname(pathname: string): string {
+  if (pathname === "/api/dashboard") {
+    return "/";
+  }
+  if (pathname.startsWith("/api/dashboard/")) {
+    return pathname.slice("/api/dashboard".length);
+  }
+  if (pathname === "/api") {
+    return "/";
+  }
+  if (pathname.startsWith("/api/")) {
+    return pathname.slice("/api".length);
+  }
+  return pathname;
 }
 
 function parseBooleanQuery(value: string | null): boolean | undefined {
@@ -1053,6 +1073,17 @@ function handleModels(): RouteResult {
   return { status: 200, body: modelHealth };
 }
 
+function handleReliability(): RouteResult {
+  const payload = withCache("reliability", RELIABILITY_TTL_MS, () => parseJSONFile<unknown>(config.reliabilityFile));
+  if (payload === null) {
+    return {
+      status: 404,
+      body: { error: "not_found", message: "Reliability data not available" },
+    };
+  }
+  return { status: 200, body: payload };
+}
+
 function handleComms(): RouteResult {
   const payload = withCache("comms", COMMS_TTL_MS, () => loadCommsData());
   return { status: 200, body: payload };
@@ -1095,7 +1126,7 @@ function handlePutPrefs(body: string, username: string): RouteResult {
 }
 
 function routePut(url: URL, body: string, username: string): RouteResult {
-  const pathname = url.pathname;
+  const pathname = normalizePathname(url.pathname);
   if (pathname === "/prefs") {
     return handlePutPrefs(body, username);
   }
@@ -1103,7 +1134,7 @@ function routePut(url: URL, body: string, username: string): RouteResult {
 }
 
 function routeRequest(url: URL, username?: string): RouteResult {
-  const pathname = url.pathname;
+  const pathname = normalizePathname(url.pathname);
 
   if (pathname === "/health") {
     return handleHealth();
@@ -1142,6 +1173,10 @@ function routeRequest(url: URL, username?: string): RouteResult {
 
   if (pathname === "/models") {
     return handleModels();
+  }
+
+  if (pathname === "/reliability") {
+    return handleReliability();
   }
 
   if (pathname === "/comms") {
