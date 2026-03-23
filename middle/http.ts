@@ -35,7 +35,7 @@ import type {
 import { DEFAULT_ATTEMPT_BUDGETS } from "../core/types.js";
 import type { Config } from "./config.js";
 import { buildPrompt } from "./prompt.js";
-import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch, taskArtifactDir, taskBranch } from "./journal.js";
+import { commitJournal, createTaskBranch, getBranchRef, getFailureSummaries, getJournalContent, mergeTaskBranch, taskArtifactDir, taskBranch } from "./journal.js";
 import { agentRole, loadRegistry, validateMetadataRoles, type Registry } from "./registry.js";
 import { ensureWorktree, getWorktreePath, removeWorktree, writeTaskContext } from "./worktree.js";
 import { verifyArtifacts } from "./finalize.js";
@@ -125,6 +125,7 @@ interface StatusUpdateBody {
   evidence?: string;
   blocker?: string;
   stateRef?: StateRef;
+  noCommitEvidence?: boolean;
   children?: Array<{
     title: string;
     description: string;
@@ -173,6 +174,8 @@ interface DecomposeBody {
   }>;
   approach?: string;
   coordinationMode?: "sequential" | "parallel";
+  stateRef?: StateRef;
+  noCommitEvidence?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -419,8 +422,98 @@ function emitAutoIncident(core: Core, event: Event): void {
   }
 }
 
-function defaultStateRef(): StateRef {
-  return { branch: "main", commit: "0000000", parentCommit: "0000000" };
+function hasRealStateRef(stateRef: StateRef | null | undefined): stateRef is StateRef {
+  const branch = typeof stateRef?.branch === "string" ? stateRef.branch.trim() : "";
+  const commit = typeof stateRef?.commit === "string" ? stateRef.commit.trim() : "";
+  const parentCommit = typeof stateRef?.parentCommit === "string" ? stateRef.parentCommit.trim() : "";
+  return Boolean(branch) && Boolean(commit) && Boolean(parentCommit) && !/^0+$/.test(commit) && !/^0+$/.test(parentCommit);
+}
+
+function fallbackBypassedStateRef(taskId: string): StateRef {
+  return {
+    branch: taskBranch(taskId),
+    commit: "no-commit-evidence",
+    parentCommit: "no-commit-evidence",
+  };
+}
+
+function deriveTaskStateRef(config: Config, task: Task): StateRef | null {
+  const repoPath = resolvedTaskRepo(config, task);
+  if (repoPath) {
+    const ref = getBranchRef(repoPath, taskBranch(task.id));
+    if (ref) return ref;
+  }
+  return getBranchRef(config.journalRepoPath, taskBranch(task.id));
+}
+
+function commitEvidenceRequired(config: Config, task: Task, action: string): RouteResult {
+  const message = "Phase transition requires a real commit hash as evidence.";
+  console.warn(`[http] T${task.id} rejected ${action}: missing commit evidence`);
+  appendIncident(
+    config,
+    "warning",
+    "commit-evidence-missing",
+    `T${task.id} missing commit evidence`,
+    `${action} rejected for T${task.id}: ${message}`,
+    ["commit-evidence", `task-${task.id}`],
+  );
+  return { status: 422, body: { error: "commit_required", message } };
+}
+
+interface CommitEvidenceResolution {
+  stateRef: StateRef | null;
+  bypassed: boolean;
+}
+
+function resolveCommitEvidence(
+  config: Config,
+  task: Task,
+  action: string,
+  stateRef?: StateRef,
+  noCommitEvidence = false,
+): CommitEvidenceResolution | RouteResult {
+  if (hasRealStateRef(stateRef)) {
+    return { stateRef, bypassed: false };
+  }
+
+  if (!noCommitEvidence) {
+    return commitEvidenceRequired(config, task, action);
+  }
+
+  console.warn(`[http] T${task.id} accepted ${action} without client commit evidence; flagging for audit`);
+  return {
+    stateRef: deriveTaskStateRef(config, task),
+    bypassed: true,
+  };
+}
+
+function recordCommitEvidenceMetadata(
+  core: Core,
+  task: Task,
+  ts: number,
+  metadataKey: string | null,
+  stateRef: StateRef | null,
+  bypassed: boolean,
+  reason: string,
+): RouteResult | null {
+  const patch: Record<string, unknown> = {};
+  if (metadataKey && stateRef) {
+    patch[metadataKey] = stateRef;
+  }
+  if (bypassed) {
+    patch["noCommitEvidence"] = true;
+  }
+  if (Object.keys(patch).length === 0) return null;
+
+  const event: MetadataUpdated = {
+    type: "MetadataUpdated",
+    taskId: task.id,
+    ts,
+    patch,
+    reason,
+    source: { type: "middle", id: "daemon" },
+  };
+  return submitOrError(core, event);
 }
 
 function truncateText(input: string, maxChars: number): string {
@@ -1510,19 +1603,19 @@ function handleStatusUpdate(
 
     switch (b.status) {
       case "review":
-        return applyReviewTransition(core, task, fenceToken, ctx, now, b.evidence);
+        return applyReviewTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef, b.noCommitEvidence === true);
 
       case "done":
-        return applyDoneTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef);
+        return applyDoneTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef, b.noCommitEvidence === true);
 
       case "reject":
-        return applyRejectTransition(core, config, task, fenceToken, ctx, now, b.evidence);
+        return applyRejectTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef, b.noCommitEvidence === true);
 
       case "blocked":
         return applyBlockedTransition(core, config, task, now, b.blocker ?? b.evidence ?? "No reason provided", ctx);
 
       case "pending":
-        return applyChangesRequestedTransition(core, task, fenceToken, ctx, now, b.evidence);
+        return applyChangesRequestedTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef, b.noCommitEvidence === true);
 
       case "execute":
         return applyExecuteTransition(core, task, fenceToken, ctx, now);
@@ -1743,11 +1836,14 @@ function handleMetadataUpdate(
 /** review: execution.active → review.ready */
 function applyReviewTransition(
   core: Core,
+  config: Config,
   task: Task,
   fenceToken: number,
   ctx: AgentContext,
   ts: number,
   evidence?: string,
+  stateRef?: StateRef,
+  noCommitEvidence = false,
 ): RouteResult {
   if (task.phase !== "execution" || task.condition !== "active") {
     return {
@@ -1759,7 +1855,20 @@ function applyReviewTransition(
     };
   }
 
-  // Update metadata with evidence
+  const commitEvidence = resolveCommitEvidence(config, task, "submit for review", stateRef, noCommitEvidence);
+  if ("status" in commitEvidence) return commitEvidence;
+
+  const metadataErr = recordCommitEvidenceMetadata(
+    core,
+    task,
+    ts,
+    "submittedStateRef",
+    commitEvidence.stateRef,
+    commitEvidence.bypassed,
+    "recorded submit commit evidence",
+  );
+  if (metadataErr) return metadataErr;
+
   if (evidence) {
     const metaEvent: Event = {
       type: "AgentExited",
@@ -1880,9 +1989,29 @@ function applyDoneTransition(
   ts: number,
   evidence?: string,
   stateRef?: StateRef,
+  noCommitEvidence = false,
 ): RouteResult {
+  const action = task.phase === "review" ? "approve review" : "complete task";
+  const commitEvidence = resolveCommitEvidence(config, task, action, stateRef, noCommitEvidence);
+  if ("status" in commitEvidence) return commitEvidence;
+
+  const effectiveStateRef = commitEvidence.stateRef ?? (commitEvidence.bypassed ? fallbackBypassedStateRef(task.id) : null);
+  if (!effectiveStateRef) {
+    return commitEvidenceRequired(config, task, action);
+  }
+
+  const metadataErr = recordCommitEvidenceMetadata(
+    core,
+    task,
+    ts,
+    task.phase === "review" ? "reviewDecisionStateRef" : null,
+    commitEvidence.stateRef,
+    commitEvidence.bypassed,
+    "recorded completion commit evidence",
+  );
+  if (metadataErr) return metadataErr;
+
   if (task.phase === "execution" && task.condition === "active" && task.reviewConfig === null) {
-    // Verify artifacts before allowing completion
     const verification = verifyArtifacts(task, config);
     const verificationEvent: CompletionVerificationRecorded = {
       type: "CompletionVerificationRecorded",
@@ -1908,7 +2037,7 @@ function applyDoneTransition(
       type: "TaskCompleted",
       taskId: task.id,
       ts: ts + 1,
-      stateRef: stateRef ?? defaultStateRef(),
+      stateRef: effectiveStateRef,
     };
     const err = submitOrError(core, completed);
     if (err) return err;
@@ -1934,7 +2063,6 @@ function applyDoneTransition(
     };
   }
 
-  // Verify artifacts before allowing completion (review path)
   const verification = verifyArtifacts(task, config);
   const verificationEvent: CompletionVerificationRecorded = {
     type: "CompletionVerificationRecorded",
@@ -1958,7 +2086,6 @@ function applyDoneTransition(
 
   const round = task.reviewState?.round ?? 1;
 
-  // 1. ReviewVerdictSubmitted
   const verdict: ReviewVerdictSubmitted = {
     type: "ReviewVerdictSubmitted",
     taskId: task.id,
@@ -1973,7 +2100,6 @@ function applyDoneTransition(
   let err = submitOrError(core, verdict);
   if (err) return err;
 
-  // 2. ReviewPolicyMet
   const policyMet: ReviewPolicyMet = {
     type: "ReviewPolicyMet",
     taskId: task.id,
@@ -1985,12 +2111,11 @@ function applyDoneTransition(
   err = submitOrError(core, policyMet);
   if (err) return err;
 
-  // 3. TaskCompleted
   const completed: TaskCompleted = {
     type: "TaskCompleted",
     taskId: task.id,
     ts: ts + 2,
-    stateRef: stateRef ?? defaultStateRef(),
+    stateRef: effectiveStateRef,
   };
   err = submitOrError(core, completed);
   if (err) return err;
@@ -2015,6 +2140,8 @@ function applyRejectTransition(
   ctx: AgentContext,
   ts: number,
   evidence?: string,
+  stateRef?: StateRef,
+  noCommitEvidence = false,
 ): RouteResult {
   if (task.phase !== "review" || task.condition !== "active") {
     return {
@@ -2025,6 +2152,20 @@ function applyRejectTransition(
       },
     };
   }
+
+  const commitEvidence = resolveCommitEvidence(config, task, "reject review", stateRef, noCommitEvidence);
+  if ("status" in commitEvidence) return commitEvidence;
+
+  const metadataErr = recordCommitEvidenceMetadata(
+    core,
+    task,
+    ts,
+    "reviewDecisionStateRef",
+    commitEvidence.stateRef,
+    commitEvidence.bypassed,
+    "recorded reject commit evidence",
+  );
+  if (metadataErr) return metadataErr;
 
   const round = task.reviewState?.round ?? 1;
 
@@ -2042,7 +2183,6 @@ function applyRejectTransition(
   let err = submitOrError(core, verdict);
   if (err) return err;
 
-  // Check if review attempts remain — if so, send back to execution for revision
   const reviewUsed = task.attempts.review.used;
   const reviewMax = task.attempts.review.max;
   const canRetry = reviewUsed < reviewMax;
@@ -2053,7 +2193,7 @@ function applyRejectTransition(
       taskId: task.id,
       ts: ts + 1,
       outcome: "changes_requested",
-      summary: evidence ?? "Rejected by reviewer — sending back for revision",
+      summary: evidence ?? "Rejected by reviewer - sending back for revision",
       source: { type: "middle", id: "daemon" },
     };
     err = submitOrError(core, policyMet);
@@ -2066,14 +2206,14 @@ function applyRejectTransition(
       from: { phase: "review", condition: "active" },
       to: { phase: "execution", condition: "ready" },
       reasonCode: "changes_requested",
-      reason: evidence ?? "Rejected by reviewer — revision needed",
+      reason: evidence ?? "Rejected by reviewer - revision needed",
       fenceToken,
       agentContext: ctx,
     };
     err = submitOrError(core, transition);
     if (err) return err;
 
-    notifyInformed(task, "🔄 Changes requested", evidence ?? "Rejected by reviewer — sent back for revision");
+    notifyInformed(task, "🔄 Changes requested", evidence ?? "Rejected by reviewer - sent back for revision");
 
     return {
       status: 200,
@@ -2081,45 +2221,34 @@ function applyRejectTransition(
     };
   }
 
-  // No review attempts left — terminal failure
-  const policyMet: ReviewPolicyMet = {
-    type: "ReviewPolicyMet",
-    taskId: task.id,
-    ts: ts + 1,
-    outcome: "escalated",
-    summary: evidence ?? "Rejected by reviewer — no review attempts remaining",
-    source: { type: "middle", id: "daemon" },
+  const summary: FailureSummary = {
+    childId: null,
+    approach: "review_rejection",
+    whatFailed: evidence ?? "Rejected during review",
+    whatWasLearned: "Reviewer determined the work should not proceed.",
+    artifactRef: commitEvidence.stateRef,
   };
-  err = submitOrError(core, policyMet);
-  if (err) return err;
 
   const failed: TaskFailed = {
     type: "TaskFailed",
     taskId: task.id,
-    ts: ts + 2,
+    ts: ts + 1,
     reason: "review_rejected",
     phase: "review",
-    summary: {
-      childId: null,
-      approach: "review phase",
-      whatFailed: evidence ?? "Rejected by reviewer",
-      whatWasLearned: "Reviewer rejected the submission. All review attempts exhausted.",
-      artifactRef: null,
-    },
+    summary,
   };
   err = submitOrError(core, failed);
   if (err) return err;
 
-  notifyInformed(task, "❌ Rejected (final)", evidence ?? "Rejected by reviewer — all attempts exhausted");
+  notifyInformed(task, "❌ Rejected", evidence ?? "Rejected during review");
   cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
-    body: { ok: true, taskId: task.id, transition: "review.active → failed (review budget exhausted)" },
+    body: { ok: true, taskId: task.id, transition: "review.active → failed" },
   };
 }
 
-/** blocked: any active state → TaskBlocked */
 function applyBlockedTransition(
   core: Core,
   config: Config,
@@ -2196,11 +2325,14 @@ function applyCancelTransition(
 /** pending (changes_requested): review.active → execution.ready */
 function applyChangesRequestedTransition(
   core: Core,
+  config: Config,
   task: Task,
   fenceToken: number,
   ctx: AgentContext,
   ts: number,
   evidence?: string,
+  stateRef?: StateRef,
+  noCommitEvidence = false,
 ): RouteResult {
   if (task.phase !== "review" || task.condition !== "active") {
     return {
@@ -2212,9 +2344,22 @@ function applyChangesRequestedTransition(
     };
   }
 
+  const commitEvidence = resolveCommitEvidence(config, task, "request changes", stateRef, noCommitEvidence);
+  if ("status" in commitEvidence) return commitEvidence;
+
+  const metadataErr = recordCommitEvidenceMetadata(
+    core,
+    task,
+    ts,
+    "reviewDecisionStateRef",
+    commitEvidence.stateRef,
+    commitEvidence.bypassed,
+    "recorded request-changes commit evidence",
+  );
+  if (metadataErr) return metadataErr;
+
   const round = task.reviewState?.round ?? 1;
 
-  // 1. ReviewVerdictSubmitted (changes_requested)
   const verdict: ReviewVerdictSubmitted = {
     type: "ReviewVerdictSubmitted",
     taskId: task.id,
@@ -2229,7 +2374,6 @@ function applyChangesRequestedTransition(
   let err = submitOrError(core, verdict);
   if (err) return err;
 
-  // 2. ReviewPolicyMet (changes_requested)
   const policyMet: ReviewPolicyMet = {
     type: "ReviewPolicyMet",
     taskId: task.id,
@@ -2241,7 +2385,6 @@ function applyChangesRequestedTransition(
   err = submitOrError(core, policyMet);
   if (err) return err;
 
-  // 3. PhaseTransition review.active → execution.ready
   const transition: PhaseTransition = {
     type: "PhaseTransition",
     taskId: task.id,
@@ -2583,7 +2726,7 @@ function handleDecomposeCommit(
       };
     }
 
-    const b = body as { approach?: string; coordinationMode?: string };
+    const b = body as { approach?: string; coordinationMode?: string; stateRef?: StateRef; noCommitEvidence?: boolean };
     const approach = b.approach ?? (pending.approach || "Decomposed via incremental CLI");
 
     // Delegate to the one-shot handler logic by constructing a DecomposeBody
@@ -2601,6 +2744,26 @@ function handleDecomposeCommit(
     }
 
     const now = Date.now();
+
+    const commitEvidence = resolveCommitEvidence(config, task, "decompose commit", b.stateRef, b.noCommitEvidence === true);
+    if ("status" in commitEvidence) {
+      pendingDecompositions.delete(taskId);
+      return commitEvidence;
+    }
+
+    const metadataErr = recordCommitEvidenceMetadata(
+      core,
+      task,
+      now,
+      "decompositionStateRef",
+      commitEvidence.stateRef,
+      commitEvidence.bypassed,
+      "recorded decomposition commit evidence",
+    );
+    if (metadataErr) {
+      pendingDecompositions.delete(taskId);
+      return metadataErr;
+    }
 
     // Transition from analysis.active if needed (same logic as handleDecompose)
     if (task.phase === "analysis" && task.condition === "active") {
@@ -2840,6 +3003,20 @@ function handleDecompose(
     }
 
     const now = Date.now();
+
+    const commitEvidence = resolveCommitEvidence(config, task, "decompose", b.stateRef, b.noCommitEvidence === true);
+    if ("status" in commitEvidence) return commitEvidence;
+
+    const metadataErr = recordCommitEvidenceMetadata(
+      core,
+      task,
+      now,
+      "decompositionStateRef",
+      commitEvidence.stateRef,
+      commitEvidence.bypassed,
+      "recorded decomposition commit evidence",
+    );
+    if (metadataErr) return metadataErr;
 
     // Accept from analysis.active or decomposition.active
     if (task.phase === "analysis" && task.condition === "active") {

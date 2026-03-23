@@ -129,6 +129,14 @@ function initRepo(repoPath: string): void {
   execFileSync("git", ["commit", "-m", "init"], { cwd: repoPath, stdio: "ignore" });
 }
 
+function makeStateRef(taskId = "1"): { branch: string; commit: string; parentCommit: string } {
+  return {
+    branch: `task/T${taskId}`,
+    commit: `abc${taskId}1234`,
+    parentCommit: `def${taskId}5678`,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -409,6 +417,7 @@ describe("HTTP API", () => {
     const reviewRes = await request("POST", "/tasks/1/status", {
       status: "review",
       evidence: "Work is done",
+      stateRef: makeStateRef("1"),
     });
     assert.equal(reviewRes.status, 200);
 
@@ -445,6 +454,7 @@ describe("HTTP API", () => {
     const doneRes = await request("POST", "/tasks/1/status", {
       status: "done",
       evidence: "Looks good, approved",
+      stateRef: makeStateRef("1"),
     });
     assert.equal(doneRes.status, 200);
 
@@ -635,6 +645,7 @@ describe("HTTP API", () => {
     const doneRes = await request("POST", "/tasks/1/status", {
       status: "done",
       evidence: "Work completed",
+      stateRef: makeStateRef("1"),
     });
     assert.equal(doneRes.status, 200);
     assert.equal(fs.existsSync(codeWorktree!), false);
@@ -672,12 +683,224 @@ describe("HTTP API", () => {
     const doneRes = await request("POST", "/tasks/1/status", {
       status: "done",
       evidence: "Execution work complete",
+      stateRef: makeStateRef("1"),
     });
     assert.equal(doneRes.status, 200);
 
     const taskRes = await request("GET", "/tasks/1");
     const task = (taskRes.body as { task: { terminal: string | null } }).task;
     assert.equal(task.terminal, "done");
+  });
+
+  test("status review rejects missing commit evidence", async () => {
+    await request("POST", "/tasks", {
+      title: "Commit required for review",
+      description: "Submitting to review must carry commit evidence",
+      assignee: "coder",
+      reviewer: "overseer",
+      skipAnalysis: true,
+    });
+
+    await request("POST", "/tasks/1/events", {
+      type: "LeaseGranted",
+      taskId: "1",
+      ts: Date.now(),
+      fenceToken: 1,
+      agentId: "coder",
+      phase: "execution",
+      leaseTimeout: 600000,
+      sessionId: "review-required",
+      sessionType: "fresh",
+      contextBudget: 100,
+      agentContext: {
+        sessionId: "review-required",
+        agentId: "coder",
+        memoryRef: null,
+        contextTokens: null,
+        modelId: "test",
+      },
+    });
+
+    const reviewRes = await request("POST", "/tasks/1/status", {
+      status: "review",
+      evidence: "ready",
+    });
+    assert.equal(reviewRes.status, 422);
+    const body = reviewRes.body as { error: string; message: string };
+    assert.equal(body.error, "commit_required");
+    assert.match(body.message, /real commit hash/i);
+  });
+
+  test("status review accepts noCommitEvidence and flags metadata", async () => {
+    await request("POST", "/tasks", {
+      title: "Bypass review commit evidence",
+      description: "Emergency review submit",
+      assignee: "coder",
+      reviewer: "overseer",
+      skipAnalysis: true,
+    });
+
+    await request("POST", "/tasks/1/events", {
+      type: "LeaseGranted",
+      taskId: "1",
+      ts: Date.now(),
+      fenceToken: 1,
+      agentId: "coder",
+      phase: "execution",
+      leaseTimeout: 600000,
+      sessionId: "review-bypass",
+      sessionType: "fresh",
+      contextBudget: 100,
+      agentContext: {
+        sessionId: "review-bypass",
+        agentId: "coder",
+        memoryRef: null,
+        contextTokens: null,
+        modelId: "test",
+      },
+    });
+
+    const reviewRes = await request("POST", "/tasks/1/status", {
+      status: "review",
+      evidence: "emergency submit",
+      noCommitEvidence: true,
+    });
+    assert.equal(reviewRes.status, 200);
+
+    const taskRes = await request("GET", "/tasks/1");
+    const task = (taskRes.body as { task: { metadata: Record<string, unknown> } }).task;
+    assert.equal(task.metadata["noCommitEvidence"], true);
+  });
+
+  test("status done rejects missing commit evidence", async () => {
+    await request("POST", "/tasks", {
+      title: "Commit required for done",
+      description: "Direct completion should fail without commit evidence",
+      assignee: "coder",
+      skipAnalysis: true,
+    });
+
+    await request("POST", "/tasks/1/events", {
+      type: "LeaseGranted",
+      taskId: "1",
+      ts: Date.now(),
+      fenceToken: 1,
+      agentId: "coder",
+      phase: "execution",
+      leaseTimeout: 600000,
+      sessionId: "done-required",
+      sessionType: "fresh",
+      contextBudget: 100,
+      agentContext: {
+        sessionId: "done-required",
+        agentId: "coder",
+        memoryRef: null,
+        contextTokens: null,
+        modelId: "test",
+      },
+    });
+
+    const doneRes = await request("POST", "/tasks/1/status", {
+      status: "done",
+      evidence: "finished",
+    });
+    assert.equal(doneRes.status, 422);
+    const body = doneRes.body as { error: string };
+    assert.equal(body.error, "commit_required");
+  });
+
+  test("status pending rejects missing commit evidence", async () => {
+    await request("POST", "/tasks", {
+      title: "Commit required for request-changes",
+      description: "Review decisions should carry commit evidence",
+      assignee: "coder",
+      reviewer: "overseer",
+      skipAnalysis: true,
+    });
+
+    await request("POST", "/tasks/1/events", {
+      type: "LeaseGranted",
+      taskId: "1",
+      ts: Date.now(),
+      fenceToken: 1,
+      agentId: "coder",
+      phase: "execution",
+      leaseTimeout: 600000,
+      sessionId: "pending-review-1",
+      sessionType: "fresh",
+      contextBudget: 100,
+      agentContext: {
+        sessionId: "pending-review-1",
+        agentId: "coder",
+        memoryRef: null,
+        contextTokens: null,
+        modelId: "test",
+      },
+    });
+
+    await request("POST", "/tasks/1/status", {
+      status: "review",
+      evidence: "ready",
+      stateRef: makeStateRef("1"),
+    });
+
+    await request("POST", "/tasks/1/events", {
+      type: "LeaseGranted",
+      taskId: "1",
+      ts: Date.now(),
+      fenceToken: 2,
+      agentId: "overseer",
+      phase: "review",
+      leaseTimeout: 600000,
+      sessionId: "pending-review-2",
+      sessionType: "fresh",
+      contextBudget: 100,
+      agentContext: {
+        sessionId: "pending-review-2",
+        agentId: "overseer",
+        memoryRef: null,
+        contextTokens: null,
+        modelId: "test",
+      },
+    });
+
+    const pendingRes = await request("POST", "/tasks/1/status", {
+      status: "pending",
+      evidence: "needs changes",
+    });
+    assert.equal(pendingRes.status, 422);
+    const body = pendingRes.body as { error: string };
+    assert.equal(body.error, "commit_required");
+  });
+
+  test("decompose commit rejects missing commit evidence", async () => {
+    await request("POST", "/tasks", {
+      title: "Commit required for decompose commit",
+      description: "Decomposition should require commit evidence",
+      assignee: "coder",
+    });
+
+    await request("POST", "/tasks/1/claim", {
+      agentId: "coder",
+      source: "test",
+    });
+
+    const startRes = await request("POST", "/tasks/1/decompose/start");
+    assert.equal(startRes.status, 200);
+
+    const addRes = await request("POST", "/tasks/1/decompose/add-child", {
+      title: "Child task",
+      description: "Implement part one",
+      costAllocation: 10,
+    });
+    assert.equal(addRes.status, 200);
+
+    const commitRes = await request("POST", "/tasks/1/decompose/commit", {
+      approach: "Split into one child",
+    });
+    assert.equal(commitRes.status, 422);
+    const body = commitRes.body as { error: string };
+    assert.equal(body.error, "commit_required");
   });
 
   test("decompose cancel clears pending incremental session", async () => {
