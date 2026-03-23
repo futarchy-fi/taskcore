@@ -153,6 +153,7 @@ test("task plan materializes a markdown checklist into child tasks end-to-end", 
     description: "Verify task plan end-to-end",
     assignee: "coder",
     costBudget: 25,
+    repo: defaultRepoPath,
   });
   assert.equal(createRes.status, 201);
 

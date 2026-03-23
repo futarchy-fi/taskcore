@@ -229,12 +229,22 @@ function nonEmptyString(value: unknown): string | null {
   return trimmed ? trimmed : null;
 }
 
-function resolvedTaskRepo(task: Task | null | undefined, config: Config): string | null {
-  return nonEmptyString(task?.metadata["repo"]) ?? nonEmptyString(config.defaultCodeRepo);
+function taskMetadataRepo(task: Task | null | undefined): string | null {
+  return nonEmptyString(task?.metadata["repo"]);
 }
 
 function resolvedTaskBaseBranch(task: Task | null | undefined): string | null {
   return nonEmptyString(task?.metadata["base_branch"]);
+}
+
+function repoRequiredResult(message: string): RouteResult {
+  return {
+    status: 422,
+    body: {
+      error: "repo_required",
+      message,
+    },
+  };
 }
 
 function nextTaskId(core: Core): string {
@@ -1244,15 +1254,11 @@ function handleCreateTask(
       }
     }
 
-    const repo = nonEmptyString(b.repo) ?? resolvedTaskRepo(parentTask, config);
+    const repo = nonEmptyString(b.repo) ?? taskMetadataRepo(parentTask);
     if (!repo) {
-      return {
-        status: 422,
-        body: {
-          error: "repo_required",
-          message: "Task creation requires explicit repo metadata. Provide repo or create under a repo-bound parent task.",
-        },
-      };
+      return repoRequiredResult(
+        "Task creation requires explicit repo metadata. Provide repo or create under a repo-bound parent task.",
+      );
     }
     const baseBranch = nonEmptyString(b.baseBranch ?? b.base_branch) ?? resolvedTaskBaseBranch(parentTask);
 
@@ -2310,6 +2316,13 @@ function handleDecomposeAddChild(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
+    const parentRepo = taskMetadataRepo(task);
+    if (!parentRepo) {
+      return repoRequiredResult(
+        `Task ${taskId} is missing explicit repo metadata. Add metadata.repo before creating child tasks.`,
+      );
+    }
+
     const b = body as {
       title?: string;
       description?: string;
@@ -2449,6 +2462,24 @@ function handleDecomposeCommit(
       };
     }
 
+    let task = core.getTask(taskId);
+    if (!task) {
+      pendingDecompositions.delete(taskId);
+      return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
+    }
+    if (task.terminal) {
+      pendingDecompositions.delete(taskId);
+      return { status: 409, body: { error: "terminal", message: `Task ${taskId} is already ${task.terminal}` } };
+    }
+
+    const parentRepo = taskMetadataRepo(task);
+    if (!parentRepo) {
+      pendingDecompositions.delete(taskId);
+      return repoRequiredResult(
+        `Task ${taskId} is missing explicit repo metadata. Add metadata.repo before creating child tasks.`,
+      );
+    }
+
     if (pending.children.length === 0) {
       return {
         status: 400,
@@ -2462,16 +2493,6 @@ function handleDecomposeCommit(
     // Delegate to the one-shot handler logic by constructing a DecomposeBody
     // and reusing handleDecompose's internals. Instead, we directly inline the
     // same logic to avoid coupling, since we already have the pending state.
-
-    let task = core.getTask(taskId);
-    if (!task) {
-      pendingDecompositions.delete(taskId);
-      return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
-    }
-    if (task.terminal) {
-      pendingDecompositions.delete(taskId);
-      return { status: 409, body: { error: "terminal", message: `Task ${taskId} is already ${task.terminal}` } };
-    }
 
     const now = Date.now();
 
@@ -2563,7 +2584,6 @@ function handleDecomposeCommit(
       }
 
       const parentPriority = (task.metadata["priority"] as string | undefined) ?? "medium";
-      const parentRepo = resolvedTaskRepo(task, config);
       const parentBaseBranch = resolvedTaskBaseBranch(task);
       const metadata: Record<string, unknown> = {};
       if (child.assignee) metadata["assignee"] = child.assignee;
@@ -2716,6 +2736,13 @@ function handleDecompose(
       return { status: 409, body: { error: "terminal", message: `Task ${taskId} is already ${task.terminal}` } };
     }
 
+    const parentRepo = taskMetadataRepo(task);
+    if (!parentRepo) {
+      return repoRequiredResult(
+        `Task ${taskId} is missing explicit repo metadata. Add metadata.repo before creating child tasks.`,
+      );
+    }
+
     const now = Date.now();
 
     // Accept from analysis.active or decomposition.active
@@ -2811,7 +2838,6 @@ function handleDecompose(
       }
 
       const parentPriority = (task.metadata["priority"] as string | undefined) ?? "medium";
-      const parentRepo = resolvedTaskRepo(task, config);
       const parentBaseBranch = resolvedTaskBaseBranch(task);
       const metadata: Record<string, unknown> = {};
       if (child.assignee) metadata["assignee"] = child.assignee;
