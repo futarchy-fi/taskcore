@@ -136,3 +136,22 @@ test("resolveCommitEvidence supports --no-commit and warns for audits", () => {
   assert.deepEqual(result, { noCommitEvidence: true });
   assert.match(stderr, /flagged in audits/);
 });
+
+
+test("resolveCommitEvidence uses a branch that actually contains an explicit commit", () => {
+  const repoPath = makeTempDir();
+  const refs = initRepoWithTaskBranch(repoPath);
+  execFileSync("git", ["checkout", "main"], { cwd: repoPath, stdio: "ignore" });
+  writeTaskContext(repoPath, repoPath);
+  process.env.TASKCORE_AGENT_ID = "codex.41";
+
+  const { result } = captureStderr(() => withCwd(repoPath, () => resolveCommitEvidence("1", { commit: refs.head }, "submit")));
+
+  assert.deepEqual(result, {
+    stateRef: {
+      branch: "task/T1",
+      commit: refs.head,
+      parentCommit: refs.parent,
+    },
+  });
+});

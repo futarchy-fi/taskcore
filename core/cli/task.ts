@@ -539,9 +539,10 @@ function resolveCommitRepo(taskContext: TaskContext | null): string | null {
 }
 
 function resolveBranchForCommit(repoPath: string, commit: string): string {
+  let current: string | null = null;
   try {
-    const current = gitCapture(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
-    if (current && current !== "HEAD") return current;
+    const value = gitCapture(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    current = value && value !== "HEAD" ? value : null;
   } catch {
     // Fall through to branch search.
   }
@@ -557,12 +558,13 @@ function resolveBranchForCommit(repoPath: string, commit: string): string {
       .map((line) => line.trim())
       .filter(Boolean)
       .filter((branch) => branch !== "HEAD");
+    if (current && branches.includes(current)) return current;
     if (branches.length > 0) return branches[0]!;
   } catch {
     // Fall through.
   }
 
-  return "HEAD";
+  return current ?? "HEAD";
 }
 
 function resolveStateRef(repoPath: string, commitish?: string): StateRef {
