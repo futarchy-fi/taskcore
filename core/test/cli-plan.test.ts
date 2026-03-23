@@ -18,6 +18,7 @@ let tmpDir: string;
 let port: number;
 let config: Config;
 let defaultRepoPath: string;
+let worktreeBaseDir: string;
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const taskCliPath = path.join(repoRoot, "core", "cli", "task.ts");
@@ -98,7 +99,7 @@ async function setup(): Promise<void> {
   const dbPath = path.join(tmpDir, "test.db");
   port = 19800 + Math.floor(Math.random() * 1000);
   const journalRepoPath = path.join(tmpDir, "journal");
-  const worktreeBaseDir = path.join(tmpDir, "worktrees");
+  worktreeBaseDir = path.join(tmpDir, "worktrees");
   const workspaceDir = path.join(tmpDir, "workspace");
   const agentRegistry = path.join(tmpDir, "registry.json");
 
@@ -175,7 +176,7 @@ test("task plan materializes a markdown checklist into child tasks end-to-end", 
   const homeDir = path.join(tmpDir, "home");
   fs.mkdirSync(homeDir, { recursive: true });
 
-  const cli = await runTaskCli(tmpDir, [
+  const cli = await runTaskCli(path.join(worktreeBaseDir, "code-T1"), [
     "plan",
     "--file",
     planPath,

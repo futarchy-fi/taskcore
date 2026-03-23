@@ -1631,9 +1631,11 @@ async function cmdLog(argv: string[], jsonMode: boolean): Promise<void> {
   });
 
   // Step 3: Complete it
+  const commitEvidence = resolveCommitEvidence(taskId, flags, "complete");
   await apiRequest("POST", `/tasks/${taskId}/status`, {
     status: "done",
     evidence,
+    ...commitEvidence,
   });
 
   if (jsonMode) {
@@ -2413,9 +2415,11 @@ async function cmdDecompose(argv: string[], jsonMode: boolean): Promise<void> {
         return child;
       });
 
+      const commitEvidence = resolveCommitEvidence(taskId, flags, "decompose");
       const response = await apiRequest("POST", `/tasks/${taskId}/decompose`, {
         children,
         coordinationMode: strategy,
+        ...commitEvidence,
       });
 
       if (jsonMode) {
@@ -2534,9 +2538,11 @@ async function cmdPlan(argv: string[], jsonMode: boolean): Promise<void> {
     return child;
   });
 
+  const commitEvidence = resolveCommitEvidence(taskId, flags, "decompose");
   const response = await apiRequest("POST", `/tasks/${taskId}/decompose`, {
     children,
     coordinationMode: strategy,
+    ...commitEvidence,
   });
 
   if (jsonMode) {
