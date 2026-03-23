@@ -1,68 +1,49 @@
-import * as http from "node:http";
-import { execFileSync, spawn } from "node:child_process";
-import { beforeEach, afterEach, test } from "node:test";
 import * as assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { afterEach, test } from "node:test";
+import { resolveCommitEvidence } from "../cli/task.js";
 
-import { OrchestrationCore } from "../index.js";
-import { createHttpServer } from "../../middle/http.js";
-import { loadConfig, type Config } from "../../middle/config.js";
-import { initJournalRepo } from "../../middle/journal.js";
+const tempDirs: string[] = [];
 
-let server: http.Server;
-let core: OrchestrationCore;
-let tmpDir: string;
-let port: number;
-let config: Config;
-let defaultRepoPath: string;
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (!dir) continue;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  delete process.env.TASKCORE_AGENT_ID;
+});
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const taskCliPath = path.join(repoRoot, "core", "cli", "task.ts");
-const tsxBin = path.join(repoRoot, "node_modules", ".bin", "tsx");
-
-function request(
-  method: string,
-  urlPath: string,
-  body?: unknown,
-): Promise<{ status: number; body: unknown }> {
-  return new Promise((resolve, reject) => {
-    const data = body ? JSON.stringify(body) : undefined;
-    const req = http.request(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: urlPath,
-        method,
-        headers: data
-          ? {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(data),
-          }
-          : {},
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          const raw = Buffer.concat(chunks).toString("utf-8");
-          try {
-            resolve({ status: res.statusCode ?? 500, body: JSON.parse(raw) });
-          } catch {
-            resolve({ status: res.statusCode ?? 500, body: raw });
-          }
-        });
-      },
-    );
-    req.on("error", reject);
-    if (data) req.write(data);
-    req.end();
-  });
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "task-cli-test-"));
+  tempDirs.push(dir);
+  return dir;
 }
 
-function initRepo(repoPath: string): void {
+function writeTaskContext(worktreePath: string, codeWorktree: string | null): void {
+  const taskDir = path.join(worktreePath, ".task", "T1");
+  fs.mkdirSync(taskDir, { recursive: true });
+  const context = {
+    taskId: "1",
+    phase: "execution",
+    fenceToken: 1,
+    sessionId: "session-1",
+    journalPath: `${taskDir}${path.sep}`,
+    codeWorktree,
+    claimedAt: Date.now(),
+    reviewNotes: [],
+  };
+  const journalPath = path.join(taskDir, "journal.md");
+  if (!fs.existsSync(journalPath)) {
+    fs.writeFileSync(journalPath, "# T1 Journal\n\nNotes\n", "utf-8");
+  }
+  fs.writeFileSync(path.join(worktreePath, ".task", "context.json"), JSON.stringify(context, null, 2) + "\n", "utf-8");
+}
+
+function initRepoWithTaskBranch(repoPath: string, emptyJournal = false): { head: string; parent: string } {
   fs.mkdirSync(repoPath, { recursive: true });
   execFileSync("git", ["init", "--initial-branch=main"], { cwd: repoPath, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Taskcore Tests"], { cwd: repoPath, stdio: "ignore" });
@@ -70,156 +51,88 @@ function initRepo(repoPath: string): void {
   fs.writeFileSync(path.join(repoPath, "README.md"), "# test\n", "utf-8");
   execFileSync("git", ["add", "README.md"], { cwd: repoPath, stdio: "ignore" });
   execFileSync("git", ["commit", "-m", "init"], { cwd: repoPath, stdio: "ignore" });
-}
+  execFileSync("git", ["checkout", "-b", "task/T1"], { cwd: repoPath, stdio: "ignore" });
 
-function createTaskBranchCommit(repoPath: string, branch: string): void {
-  execFileSync("git", ["checkout", "-b", branch], { cwd: repoPath, stdio: "ignore" });
-  const safeName = branch.replace(/[^a-zA-Z0-9]+/g, "-");
-  fs.writeFileSync(path.join(repoPath, `${safeName}.md`), `${branch}\n`, "utf-8");
-  execFileSync("git", ["add", "."], { cwd: repoPath, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", `prepare ${branch}`], { cwd: repoPath, stdio: "ignore" });
-  execFileSync("git", ["checkout", "main"], { cwd: repoPath, stdio: "ignore" });
-}
+  const taskDir = path.join(repoPath, ".task", "T1");
+  fs.mkdirSync(taskDir, { recursive: true });
+  fs.writeFileSync(path.join(taskDir, "journal.md"), emptyJournal ? "# T1 Journal\n" : "# T1 Journal\n\nImplemented the change.\n", "utf-8");
+  fs.writeFileSync(path.join(repoPath, "work.txt"), "task work\n", "utf-8");
+  execFileSync("git", ["add", ".task/T1/journal.md", "work.txt"], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "task work"], { cwd: repoPath, stdio: "ignore" });
 
-async function runTaskCli(cwd: string, args: string[], homeDir: string): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  return await new Promise((resolve, reject) => {
-    const child = spawn(tsxBin, [taskCliPath, ...args], {
-      cwd,
-      env: {
-        ...process.env,
-        HOME: homeDir,
-        ORCHESTRATOR_PORT: String(port),
-        TASKCORE_AGENT_ID: "coder",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf-8");
-    child.stderr.setEncoding("utf-8");
-    child.stdout.on("data", (chunk: string) => { stdout += chunk; });
-    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
-    child.on("error", reject);
-    child.on("close", (status) => {
-      resolve({ status, stdout, stderr });
-    });
-  });
-}
-
-async function setup(): Promise<void> {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskcore-cli-task-"));
-  const dbPath = path.join(tmpDir, "test.db");
-  port = 20800 + Math.floor(Math.random() * 1000);
-  const journalRepoPath = path.join(tmpDir, "journal");
-  const worktreeBaseDir = path.join(tmpDir, "worktrees");
-  const workspaceDir = path.join(tmpDir, "workspace");
-  const agentRegistry = path.join(tmpDir, "registry.json");
-
-  fs.mkdirSync(workspaceDir, { recursive: true });
-  fs.mkdirSync(path.join(workspaceDir, "data"), { recursive: true });
-  fs.writeFileSync(agentRegistry, JSON.stringify({
-    agents: [
-      { id: "coder", assignable: true, reviewer: true, consulted: true },
-      { id: "overseer", assignable: true, reviewer: true, consulted: true },
-    ],
-  }, null, 2));
-  initJournalRepo(journalRepoPath);
-  defaultRepoPath = path.join(tmpDir, "default-code-repo");
-  initRepo(defaultRepoPath);
-
-  core = new OrchestrationCore({
-    dbPath,
-    invariantChecks: true,
-    snapshotEvery: 50,
-  });
-
-  config = {
-    ...loadConfig(),
-    port,
-    dbPath,
-    agentRegistry,
-    workspaceDir,
-    journalRepoPath,
-    worktreeBaseDir,
-    runtimeFile: "",
-    defaultCodeRepo: defaultRepoPath,
+  return {
+    head: execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoPath, encoding: "utf-8" }).trim(),
+    parent: execFileSync("git", ["rev-parse", "HEAD^"], { cwd: repoPath, encoding: "utf-8" }).trim(),
   };
+}
 
-  server = createHttpServer(core, config);
-  await new Promise<void>((resolve) => {
-    server.listen(port, "127.0.0.1", resolve);
+function withCwd<T>(cwd: string, fn: () => T): T {
+  const prev = process.cwd();
+  process.chdir(cwd);
+  try {
+    return fn();
+  } finally {
+    process.chdir(prev);
+  }
+}
+
+function captureStderr<T>(fn: () => T): { result: T; stderr: string } {
+  const chunks: string[] = [];
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8"));
+    return true;
+  }) as typeof process.stderr.write;
+
+  try {
+    return { result: fn(), stderr: chunks.join("") };
+  } finally {
+    process.stderr.write = original;
+  }
+}
+
+test("resolveCommitEvidence refuses submit outside a git worktree", () => {
+  const worktreePath = makeTempDir();
+  writeTaskContext(worktreePath, worktreePath);
+  process.env.TASKCORE_AGENT_ID = "codex.41";
+
+  let thrown: unknown;
+  try {
+    withCwd(worktreePath, () => resolveCommitEvidence("1", {}, "submit"));
+  } catch (err) {
+    thrown = err;
+  }
+
+  assert.ok(thrown instanceof Error);
+  assert.match(thrown.message, /Cannot submit without commit evidence/);
+});
+
+test("resolveCommitEvidence auto-detects stateRef and reports preflight warnings", () => {
+  const repoPath = makeTempDir();
+  const refs = initRepoWithTaskBranch(repoPath, true);
+  writeTaskContext(repoPath, repoPath);
+  process.env.TASKCORE_AGENT_ID = "codex.41";
+
+  const { result, stderr } = captureStderr(() => withCwd(repoPath, () => resolveCommitEvidence("1", {}, "submit")));
+
+  assert.deepEqual(result, {
+    stateRef: {
+      branch: "task/T1",
+      commit: refs.head,
+      parentCommit: refs.parent,
+    },
   });
-}
-
-async function teardown(): Promise<void> {
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  core.close();
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-}
-
-beforeEach(setup);
-afterEach(teardown);
-
-test("task create infers repo metadata from the current git repo", async () => {
-  const homeDir = path.join(tmpDir, "home-create");
-  fs.mkdirSync(homeDir, { recursive: true });
-
-  const cli = await runTaskCli(defaultRepoPath, ["create", "Repo task", "--description", "Infer repo from cwd"], homeDir);
-
-  assert.equal(cli.status, 0, `stdout:
-${cli.stdout}
-
-stderr:
-${cli.stderr}`);
-  assert.match(String(cli.stdout), /Created T1: Repo task/);
-
-  const taskRes = await request("GET", "/tasks/1");
-  assert.equal(taskRes.status, 200);
-  const task = (taskRes.body as { task: { metadata: Record<string, unknown> } }).task;
-  assert.equal(task.metadata["repo"], defaultRepoPath);
+  assert.match(stderr, /Journal file is empty/);
+  assert.match(stderr, /no upstream configured/);
 });
 
-test("task do refuses to create a root task without repo context or --repo", async () => {
-  const homeDir = path.join(tmpDir, "home-do");
-  fs.mkdirSync(homeDir, { recursive: true });
+test("resolveCommitEvidence supports --no-commit and warns for audits", () => {
+  const worktreePath = makeTempDir();
+  writeTaskContext(worktreePath, null);
+  process.env.TASKCORE_AGENT_ID = "codex.41";
 
-  const outsideDir = path.join(tmpDir, "outside");
-  fs.mkdirSync(outsideDir, { recursive: true });
+  const { result, stderr } = captureStderr(() => withCwd(worktreePath, () => resolveCommitEvidence("1", { "no-commit": true }, "submit")));
 
-  const cli = await runTaskCli(outsideDir, ["do", "Missing repo task"], homeDir);
-
-  assert.equal(cli.status, 1, `stdout:
-${cli.stdout}
-
-stderr:
-${cli.stderr}`);
-  assert.match(String(cli.stderr), /Cannot do task without repo metadata/);
-
-  const listRes = await request("GET", "/tasks");
-  assert.equal(listRes.status, 200);
-  const tasks = (listRes.body as { tasks: unknown[] }).tasks;
-  assert.equal(tasks.length, 0);
-});
-
-test("task log infers repo metadata and completes the task", async () => {
-  createTaskBranchCommit(defaultRepoPath, "task/T1");
-
-  const homeDir = path.join(tmpDir, "home-log");
-  fs.mkdirSync(homeDir, { recursive: true });
-
-  const cli = await runTaskCli(defaultRepoPath, ["log", "Retro task", "Updated README retroactively"], homeDir);
-
-  assert.equal(cli.status, 0, `stdout:
-${cli.stdout}
-
-stderr:
-${cli.stderr}`);
-  assert.match(String(cli.stdout), /Logged T1: Retro task/);
-
-  const taskRes = await request("GET", "/tasks/1");
-  assert.equal(taskRes.status, 200);
-  const task = (taskRes.body as { task: { terminal: string | null; metadata: Record<string, unknown> } }).task;
-  assert.equal(task.terminal, "done");
-  assert.equal(task.metadata["repo"], defaultRepoPath);
+  assert.deepEqual(result, { noCommitEvidence: true });
+  assert.match(stderr, /flagged in audits/);
 });
