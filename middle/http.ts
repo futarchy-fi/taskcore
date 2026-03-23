@@ -35,7 +35,7 @@ import type {
 import { DEFAULT_ATTEMPT_BUDGETS } from "../core/types.js";
 import type { Config } from "./config.js";
 import { buildPrompt } from "./prompt.js";
-import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch, taskBranch } from "./journal.js";
+import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch, taskArtifactDir, taskBranch } from "./journal.js";
 import { agentRole, loadRegistry, validateMetadataRoles, type Registry } from "./registry.js";
 import { ensureWorktree, getWorktreePath, removeWorktree, writeTaskContext } from "./worktree.js";
 import { verifyArtifacts } from "./finalize.js";
@@ -437,6 +437,70 @@ function loadWorkspaceConventions(config: Config): string | null {
   }
 }
 
+function resolvedTaskRepo(config: Config, task: Task | null | undefined): string | null {
+  const explicitRepo = task?.metadata["repo"];
+  if (typeof explicitRepo === "string" && explicitRepo.trim()) {
+    return explicitRepo.trim();
+  }
+  const defaultRepo = (config.defaultCodeRepo ?? "").trim();
+  return defaultRepo ? defaultRepo : null;
+}
+
+function journalRepoCandidates(config: Config, task: Task | null | undefined): string[] {
+  const candidates: string[] = [];
+  const repoPath = resolvedTaskRepo(config, task);
+  if (repoPath) candidates.push(repoPath);
+  if (!candidates.includes(config.journalRepoPath)) {
+    candidates.push(config.journalRepoPath);
+  }
+  return candidates;
+}
+
+function readTaskJournalContent(
+  config: Config,
+  task: Task | null | undefined,
+  taskId: string,
+): string | null {
+  const liveCandidates = [
+    path.join(getWorktreePath(config.worktreeBaseDir, taskId, "code"), taskArtifactDir(taskId), "journal.md"),
+    path.join(getWorktreePath(config.worktreeBaseDir, taskId, "journal"), "tasks", `T${taskId}`, "journal.md"),
+  ];
+
+  for (const journalFile of liveCandidates) {
+    if (fs.existsSync(journalFile)) {
+      return fs.readFileSync(journalFile, "utf-8");
+    }
+  }
+
+  for (const repoPath of journalRepoCandidates(config, task)) {
+    const content = getJournalContent(repoPath, taskId);
+    if (content !== null) {
+      return content;
+    }
+  }
+
+  return null;
+}
+
+function readTaskFailureSummaries(
+  config: Config,
+  task: Task | null | undefined,
+  taskId: string,
+): Array<{ taskId: string; content: string }> {
+  const seen = new Set<string>();
+  const results: Array<{ taskId: string; content: string }> = [];
+
+  for (const repoPath of journalRepoCandidates(config, task)) {
+    for (const entry of getFailureSummaries(repoPath, taskId)) {
+      if (seen.has(entry.taskId)) continue;
+      seen.add(entry.taskId);
+      results.push(entry);
+    }
+  }
+
+  return results;
+}
+
 function ensureTaskWorkspaces(config: Config, task: Task): {
   journalWorktree: string | null;
   journalPath: string | null;
@@ -448,31 +512,33 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
   let journalPath: string | null = null;
   let codeWorktree: string | null = null;
 
-  try {
-    const jBranch = taskBranch(task.id);
-    const jPath = getWorktreePath(config.worktreeBaseDir, task.id, "journal");
-    createTaskBranch(config.journalRepoPath, task.id, task.parentId);
-    ensureWorktree(config.journalRepoPath, jPath, jBranch);
-    journalWorktree = jPath;
-    journalPath = `${path.join(jPath, "tasks", `T${task.id}`)}${path.sep}`;
-  } catch (err) {
-    warnings.push(`journal worktree setup failed: ${String(err)}`);
-  }
-
-  const targetRepo = (task.metadata["repo"] as string | undefined) || config.defaultCodeRepo || undefined;
+  const targetRepo = resolvedTaskRepo(config, task);
   if (targetRepo) {
     try {
       const cPath = getWorktreePath(config.worktreeBaseDir, task.id, "code");
       const codeBranch = `task/T${task.id}`;
-      // Child tasks inherit parent's code branch; root tasks fork from base_branch/main
       const parentCodeBranch = task.parentId ? `task/T${task.parentId}` : null;
       const baseBranch = parentCodeBranch
         ?? (task.metadata["base_branch"] as string | undefined)
         ?? "main";
       ensureWorktree(targetRepo, cPath, codeBranch, baseBranch);
       codeWorktree = cPath;
+      journalPath = `${path.join(cPath, taskArtifactDir(task.id))}${path.sep}`;
     } catch (err) {
       warnings.push(`code worktree setup failed: ${String(err)}`);
+    }
+  }
+
+  if (!codeWorktree) {
+    try {
+      const jBranch = taskBranch(task.id);
+      const jPath = getWorktreePath(config.worktreeBaseDir, task.id, "journal");
+      createTaskBranch(config.journalRepoPath, task.id, task.parentId);
+      ensureWorktree(config.journalRepoPath, jPath, jBranch);
+      journalWorktree = jPath;
+      journalPath = `${path.join(jPath, "tasks", `T${task.id}`)}${path.sep}`;
+    } catch (err) {
+      warnings.push(`journal worktree setup failed: ${String(err)}`);
     }
   }
 
@@ -508,7 +574,7 @@ function writeWorkspaceTaskContext(
 function cleanupTaskWorkspaces(config: Config, task: Task): void {
   removeWorktree(config.journalRepoPath, getWorktreePath(config.worktreeBaseDir, task.id, "journal"));
 
-  const targetRepo = (task.metadata["repo"] as string | undefined) || config.defaultCodeRepo || undefined;
+  const targetRepo = resolvedTaskRepo(config, task) ?? undefined;
   if (!targetRepo) return;
 
   removeWorktree(targetRepo, getWorktreePath(config.worktreeBaseDir, task.id, "code"));
@@ -519,6 +585,11 @@ function ensureJournalWorktreeForTask(config: Config, task: Task): {
   taskDir: string;
 } {
   const workspaces = ensureTaskWorkspaces(config, task);
+  if (workspaces.codeWorktree) {
+    const taskDir = path.join(workspaces.codeWorktree, taskArtifactDir(task.id));
+    fs.mkdirSync(taskDir, { recursive: true });
+    return { journalWorktree: workspaces.codeWorktree, taskDir };
+  }
   if (!workspaces.journalWorktree) {
     throw new Error(`No journal worktree available for T${task.id}`);
   }
@@ -842,10 +913,11 @@ function handleClaimTask(
     // The daemon owns worktree creation so the CLI can stay a pure HTTP client.
     const workspace = ensureTaskWorkspaces(config, updated);
     writeWorkspaceTaskContext(updated, workspace, sessionId, fenceToken, now);
+    const parentTask = updated.parentId ? core.getTask(updated.parentId) : null;
     const parentJournal = updated.parentId
-      ? getJournalContent(config.journalRepoPath, updated.parentId)
+      ? readTaskJournalContent(config, parentTask, updated.parentId)
       : null;
-    const siblingFailures = getFailureSummaries(config.journalRepoPath, updated.id).map((entry) => ({
+    const siblingFailures = readTaskFailureSummaries(config, updated, updated.id).map((entry) => ({
       taskId: entry.taskId,
       content: truncateText(entry.content, 500),
     }));
@@ -1056,15 +1128,9 @@ function handleGetTaskJournal(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
-    const fromBranch = getJournalContent(config.journalRepoPath, taskId);
-    if (fromBranch !== null) {
-      return { status: 200, body: { taskId, content: fromBranch, hasJournal: true } };
-    }
-
-    const journalWorktree = getWorktreePath(config.worktreeBaseDir, taskId, "journal");
-    const journalFile = path.join(journalWorktree, "tasks", `T${taskId}`, "journal.md");
-    if (fs.existsSync(journalFile)) {
-      return { status: 200, body: { taskId, content: fs.readFileSync(journalFile, "utf-8"), hasJournal: true } };
+    const content = readTaskJournalContent(config, task, taskId);
+    if (content !== null) {
+      return { status: 200, body: { taskId, content, hasJournal: true } };
     }
 
     return { status: 200, body: { taskId, content: "", hasJournal: false } };
@@ -1174,10 +1240,10 @@ function handleReviewContext(
     }
 
     // Journal content
-    const journalContent = getJournalContent(config.journalRepoPath, taskId);
+    const journalContent = readTaskJournalContent(config, task, taskId);
 
     // Code diff
-    const targetRepo = task.metadata["repo"] as string | undefined;
+    const targetRepo = resolvedTaskRepo(config, task);
     let codeDiff: string | null = null;
     const repoDir = targetRepo || config.workspaceDir;
     try {
@@ -1194,7 +1260,7 @@ function handleReviewContext(
     const previousVerdicts = reviewState?.verdicts ?? [];
 
     // Failure summaries from siblings
-    const failureSummaries = getFailureSummaries(config.journalRepoPath, taskId);
+    const failureSummaries = readTaskFailureSummaries(config, task, taskId);
 
     return {
       status: 200,

@@ -13,6 +13,17 @@ export interface TaskContextFile {
   reviewNotes: string[];
 }
 
+export const TASK_CONTEXT_DIR = ".task";
+export const TASK_CONTEXT_FILE = "context.json";
+
+export function taskContextPath(root: string): string {
+  return path.join(root, TASK_CONTEXT_DIR, TASK_CONTEXT_FILE);
+}
+
+function legacyTaskContextPath(root: string): string {
+  return path.join(root, TASK_CONTEXT_DIR);
+}
+
 // ---------------------------------------------------------------------------
 // Git worktree lifecycle
 // ---------------------------------------------------------------------------
@@ -179,7 +190,12 @@ export function writeTaskContext(
   for (const root of roots) {
     if (!root) continue;
     ensureDir(root);
-    fs.writeFileSync(path.join(root, ".task"), content, "utf-8");
+    const legacyPath = legacyTaskContextPath(root);
+    if (fs.existsSync(legacyPath) && fs.statSync(legacyPath).isFile()) {
+      fs.unlinkSync(legacyPath);
+    }
+    ensureDir(path.join(root, TASK_CONTEXT_DIR));
+    fs.writeFileSync(taskContextPath(root), content, "utf-8");
   }
 }
 

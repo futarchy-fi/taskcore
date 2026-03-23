@@ -92,6 +92,7 @@ async function setup(): Promise<void> {
     workspaceDir,
     journalRepoPath,
     worktreeBaseDir,
+    defaultCodeRepo: "",
     runtimeFile: "",
   };
 
@@ -453,7 +454,7 @@ describe("HTTP API", () => {
     assert.equal(finalTask.terminal, "done");
   });
 
-  test("claim creates workspace context and journal endpoints append/read", async () => {
+  test("claim creates legacy journal workspace and journal endpoints append/read", async () => {
     await request("POST", "/tasks", {
       title: "Claim workspace test",
       description: "Verify claim returns workspace and journal routes work",
@@ -465,9 +466,13 @@ describe("HTTP API", () => {
       source: "test",
     });
     assert.equal(claimRes.status, 200);
-    const claimBody = claimRes.body as { workspace?: { journalPath?: string | null } };
+    const claimBody = claimRes.body as {
+      workspace?: { journalPath?: string | null; journalWorktree?: string | null };
+    };
     assert.ok(claimBody.workspace);
     assert.ok(claimBody.workspace?.journalPath);
+    assert.ok(claimBody.workspace?.journalWorktree);
+    assert.match(claimBody.workspace?.journalPath ?? "", /journal-T1[\/]tasks[\/]T1[\/]$/);
 
     const writeRes = await request("POST", "/tasks/1/journal", {
       entry: "Starting implementation",
@@ -480,7 +485,65 @@ describe("HTTP API", () => {
     assert.ok(readBody.content.includes("Starting implementation"));
   });
 
-  test("claim refreshes stale .task metadata in an existing code worktree", async () => {
+  test("repo-backed claim stores journals under code worktree .task/T{id}", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+
+    await request("POST", "/tasks", {
+      title: "Repo-backed journal workspace",
+      description: "Journal artifacts should live in the code worktree",
+      assignee: "coder",
+      repo: repoPath,
+      skipAnalysis: true,
+    });
+
+    const claimRes = await request("POST", "/tasks/1/claim", {
+      agentId: "coder",
+      source: "test",
+    });
+    assert.equal(claimRes.status, 200);
+
+    const claimBody = claimRes.body as {
+      workspace?: {
+        journalPath?: string | null;
+        journalWorktree?: string | null;
+        codeWorktree?: string | null;
+      };
+    };
+    const codeWorktree = claimBody.workspace?.codeWorktree;
+    assert.ok(codeWorktree);
+    assert.equal(claimBody.workspace?.journalWorktree ?? null, null);
+    assert.equal(
+      claimBody.workspace?.journalPath,
+      `${path.join(codeWorktree!, ".task", "T1")}${path.sep}`,
+    );
+
+    fs.writeFileSync(path.join(codeWorktree!, "scratch.txt"), "left uncommitted\n", "utf-8");
+
+    const writeRes = await request("POST", "/tasks/1/journal", {
+      entry: "Repo-backed progress note",
+    });
+    assert.equal(writeRes.status, 200);
+
+    const journalFile = path.join(codeWorktree!, ".task", "T1", "journal.md");
+    assert.equal(fs.existsSync(journalFile), true);
+    assert.ok(fs.readFileSync(journalFile, "utf-8").includes("Repo-backed progress note"));
+
+    const readRes = await request("GET", "/tasks/1/journal");
+    assert.equal(readRes.status, 200);
+    const readBody = readRes.body as { content: string };
+    assert.ok(readBody.content.includes("Repo-backed progress note"));
+
+    const lastCommit = execFileSync("git", ["show", "--stat", "--format=", "HEAD"], {
+      cwd: codeWorktree!,
+      encoding: "utf-8",
+    });
+    assert.ok(lastCommit.includes(path.join(".task", "T1", "journal.md")));
+    assert.equal(lastCommit.includes("context.json"), false);
+    assert.equal(lastCommit.includes("scratch.txt"), false);
+  });
+
+  test("claim refreshes stale .task metadata into .task/context.json in an existing code worktree", async () => {
     const repoPath = path.join(tmpDir, "code-repo");
     initRepo(repoPath);
 
@@ -519,7 +582,11 @@ describe("HTTP API", () => {
       fenceToken: number;
       workspace?: { journalPath?: string | null; codeWorktree?: string | null };
     };
-    const dotask = JSON.parse(fs.readFileSync(path.join(codeWorktree, ".task"), "utf-8")) as Record<string, unknown>;
+    const taskContextDir = path.join(codeWorktree, ".task");
+    const taskContextFile = path.join(taskContextDir, "context.json");
+    assert.equal(fs.statSync(taskContextDir).isDirectory(), true);
+    assert.equal(fs.existsSync(taskContextFile), true);
+    const dotask = JSON.parse(fs.readFileSync(taskContextFile, "utf-8")) as Record<string, unknown>;
     assert.equal(dotask["taskId"], "1");
     assert.equal(dotask["sessionId"], claimBody.sessionId);
     assert.equal(dotask["fenceToken"], claimBody.fenceToken);
@@ -527,7 +594,7 @@ describe("HTTP API", () => {
     assert.equal(dotask["codeWorktree"], claimBody.workspace?.codeWorktree);
   });
 
-  test("status done cleans up journal and code worktrees", async () => {
+  test("status done cleans up repo-backed code worktrees without creating journal worktrees", async () => {
     const repoPath = path.join(tmpDir, "code-repo");
     initRepo(repoPath);
 
@@ -547,6 +614,7 @@ describe("HTTP API", () => {
 
     const claimBody = claimRes.body as {
       workspace?: {
+        journalPath?: string | null;
         journalWorktree?: string | null;
         codeWorktree?: string | null;
       };
@@ -554,7 +622,11 @@ describe("HTTP API", () => {
     const codeWorktree = claimBody.workspace?.codeWorktree;
     const journalWorktree = claimBody.workspace?.journalWorktree;
     assert.ok(codeWorktree);
-    assert.ok(journalWorktree);
+    assert.equal(journalWorktree ?? null, null);
+    assert.equal(
+      claimBody.workspace?.journalPath,
+      `${path.join(codeWorktree!, ".task", "T1")}${path.sep}`,
+    );
 
     fs.writeFileSync(path.join(codeWorktree!, "feature.txt"), "done\n", "utf-8");
     execFileSync("git", ["add", "feature.txt"], { cwd: codeWorktree!, stdio: "ignore" });
@@ -566,7 +638,7 @@ describe("HTTP API", () => {
     });
     assert.equal(doneRes.status, 200);
     assert.equal(fs.existsSync(codeWorktree!), false);
-    assert.equal(fs.existsSync(journalWorktree!), false);
+    assert.equal(fs.existsSync(path.join(config.worktreeBaseDir, "journal-T1")), false);
   });
 
   test("status done completes execution task directly when no reviewer is configured", async () => {
