@@ -20,6 +20,7 @@ let dbPath: string;
 let tmpDir: string;
 let port: number;
 let config: Config;
+let defaultRepoPath: string;
 
 function request(
   method: string,
@@ -77,6 +78,8 @@ async function setup(): Promise<void> {
     ],
   }, null, 2));
   initJournalRepo(journalRepoPath);
+  defaultRepoPath = path.join(tmpDir, "default-code-repo");
+  initRepo(defaultRepoPath);
 
   core = new OrchestrationCore({
     dbPath,
@@ -93,6 +96,7 @@ async function setup(): Promise<void> {
     journalRepoPath,
     worktreeBaseDir,
     runtimeFile: "",
+    defaultCodeRepo: defaultRepoPath,
   };
 
   server = createHttpServer(core, config);
@@ -119,6 +123,15 @@ function initRepo(repoPath: string): void {
   fs.writeFileSync(path.join(repoPath, "README.md"), "# test\n", "utf-8");
   execFileSync("git", ["add", "README.md"], { cwd: repoPath, stdio: "ignore" });
   execFileSync("git", ["commit", "-m", "init"], { cwd: repoPath, stdio: "ignore" });
+}
+
+function createTaskBranchCommit(repoPath: string, branch: string): void {
+  execFileSync("git", ["checkout", "-b", branch], { cwd: repoPath, stdio: "ignore" });
+  const safeName = branch.replace(/[^a-zA-Z0-9]+/g, "-");
+  fs.writeFileSync(path.join(repoPath, `${safeName}.md`), `${branch}\n`, "utf-8");
+  execFileSync("git", ["add", "."], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", `prepare ${branch}`], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["checkout", "main"], { cwd: repoPath, stdio: "ignore" });
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +251,19 @@ describe("HTTP API", () => {
     assert.equal(res.status, 400);
   });
 
+  test("POST /tasks rejects missing repo when no default or parent repo is available", async () => {
+    config.defaultCodeRepo = "";
+
+    const res = await request("POST", "/tasks", {
+      title: "Missing repo",
+      description: "Should fail closed",
+    });
+    assert.equal(res.status, 422);
+    const body = res.body as { error: string; message: string };
+    assert.equal(body.error, "repo_required");
+    assert.match(body.message, /explicit repo metadata/i);
+  });
+
   test("404 for unknown routes", async () => {
     const res = await request("GET", "/not-a-route");
     assert.equal(res.status, 404);
@@ -350,6 +376,8 @@ describe("HTTP API", () => {
   });
 
   test("full lifecycle: create → auto-analysis → dispatch → review → done", async () => {
+    createTaskBranchCommit(defaultRepoPath, "task/T1");
+
     // Create task
     const createRes = await request("POST", "/tasks", {
       title: "Lifecycle test",
@@ -508,7 +536,76 @@ describe("HTTP API", () => {
     assert.equal(fs.existsSync(path.join(codeWorktree, "README.md")), true);
   });
 
+  test("POST /tasks inherits repo and base_branch from the parent task", async () => {
+    const parentRepoPath = path.join(tmpDir, "parent-repo");
+    initRepo(parentRepoPath);
+
+    const parentRes = await request("POST", "/tasks", {
+      title: "Parent task",
+      description: "Carries repo metadata",
+      repo: parentRepoPath,
+      baseBranch: "release/1.0",
+    });
+    assert.equal(parentRes.status, 201);
+
+    const childRes = await request("POST", "/tasks", {
+      title: "Child task",
+      description: "Should inherit repo metadata",
+      parentId: "1",
+    });
+    assert.equal(childRes.status, 201);
+
+    const taskRes = await request("GET", "/tasks/2");
+    assert.equal(taskRes.status, 200);
+    const task = (taskRes.body as { task: { metadata: Record<string, unknown> } }).task;
+    assert.equal(task.metadata["repo"], parentRepoPath);
+    assert.equal(task.metadata["base_branch"], "release/1.0");
+  });
+
+  test("decomposition children inherit parent repo and base_branch metadata", async () => {
+    const parentRepoPath = path.join(tmpDir, "decompose-repo");
+    initRepo(parentRepoPath);
+
+    const createRes = await request("POST", "/tasks", {
+      title: "Decompose parent",
+      description: "Children should inherit repo metadata",
+      repo: parentRepoPath,
+      baseBranch: "release/1.0",
+      assignee: "coder",
+    });
+    assert.equal(createRes.status, 201);
+
+    const claimRes = await request("POST", "/tasks/1/claim", {
+      agentId: "coder",
+      source: "test",
+    });
+    assert.equal(claimRes.status, 200);
+
+    const startRes = await request("POST", "/tasks/1/decompose/start");
+    assert.equal(startRes.status, 200);
+
+    const addRes = await request("POST", "/tasks/1/decompose/add-child", {
+      title: "Child task",
+      description: "Child inherits repo metadata",
+      costAllocation: 10,
+    });
+    assert.equal(addRes.status, 200);
+
+    const commitRes = await request("POST", "/tasks/1/decompose/commit", {
+      approach: "Split implementation and keep repo bindings",
+    });
+    assert.equal(commitRes.status, 200);
+
+    const childRes = await request("GET", "/tasks/2");
+    assert.equal(childRes.status, 200);
+    const child = (childRes.body as { task: { metadata: Record<string, unknown> } }).task;
+    assert.equal(child.metadata["repo"], parentRepoPath);
+    assert.equal(child.metadata["base_branch"], "release/1.0");
+  });
+
   test("status done completes execution task directly when no reviewer is configured", async () => {
+    createTaskBranchCommit(defaultRepoPath, "task/T1");
+
     await request("POST", "/tasks", {
       title: "Direct completion",
       description: "No reviewer task can complete from execution",

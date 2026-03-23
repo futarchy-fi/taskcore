@@ -1,5 +1,5 @@
 import * as http from "node:http";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { beforeEach, afterEach, test } from "node:test";
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -17,8 +17,11 @@ let core: OrchestrationCore;
 let tmpDir: string;
 let port: number;
 let config: Config;
+let defaultRepoPath: string;
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const taskCliPath = path.join(repoRoot, "core", "cli", "task.ts");
+const tsxBin = path.join(repoRoot, "node_modules", ".bin", "tsx");
 
 function request(
   method: string,
@@ -59,6 +62,37 @@ function request(
   });
 }
 
+async function runTaskCli(cwd: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(tsxBin, [taskCliPath, ...args], {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf-8");
+    child.stderr.setEncoding("utf-8");
+    child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+    child.on("error", reject);
+    child.on("close", (status) => {
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
+function initRepo(repoPath: string): void {
+  fs.mkdirSync(repoPath, { recursive: true });
+  execFileSync("git", ["init", "--initial-branch=main"], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Taskcore Tests"], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "taskcore-tests@example.com"], { cwd: repoPath, stdio: "ignore" });
+  fs.writeFileSync(path.join(repoPath, "README.md"), "# test\n", "utf-8");
+  execFileSync("git", ["add", "README.md"], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoPath, stdio: "ignore" });
+}
+
 async function setup(): Promise<void> {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskcore-cli-plan-"));
   const dbPath = path.join(tmpDir, "test.db");
@@ -77,6 +111,8 @@ async function setup(): Promise<void> {
     ],
   }, null, 2));
   initJournalRepo(journalRepoPath);
+  defaultRepoPath = path.join(tmpDir, "default-code-repo");
+  initRepo(defaultRepoPath);
 
   core = new OrchestrationCore({
     dbPath,
@@ -93,6 +129,7 @@ async function setup(): Promise<void> {
     journalRepoPath,
     worktreeBaseDir,
     runtimeFile: "",
+    defaultCodeRepo: defaultRepoPath,
   };
 
   server = createHttpServer(core, config);
@@ -134,20 +171,20 @@ test("task plan materializes a markdown checklist into child tasks end-to-end", 
     "  Verify the parent/child shape in taskcore/dashboard.",
   ].join("\n"));
 
-  const cli = spawnSync(
-    process.execPath,
-    ["--import", "tsx", "core/cli/task.ts", "plan", "--file", planPath],
-    {
-      cwd: repoRoot,
-      env: {
-        ...process.env,
-        ORCHESTRATOR_PORT: String(port),
-        TASKCORE_AGENT_ID: "coder",
-        TASK_ID: "1",
-      },
-      encoding: "utf-8",
-    },
-  );
+  const homeDir = path.join(tmpDir, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+
+  const cli = await runTaskCli(tmpDir, [
+    "plan",
+    "--file",
+    planPath,
+  ], {
+    ...process.env,
+    HOME: homeDir,
+    ORCHESTRATOR_PORT: String(port),
+    TASKCORE_AGENT_ID: "coder",
+    TASK_ID: "1",
+  });
 
   assert.equal(cli.status, 0, `stdout:\n${cli.stdout}\n\nstderr:\n${cli.stderr}`);
   assert.match(cli.stdout, /Plan materialized for T1/);

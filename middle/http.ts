@@ -223,6 +223,20 @@ function parseBody(req: http.IncomingMessage): Promise<unknown> {
   });
 }
 
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function resolvedTaskRepo(task: Task | null | undefined, config: Config): string | null {
+  return nonEmptyString(task?.metadata["repo"]) ?? nonEmptyString(config.defaultCodeRepo);
+}
+
+function resolvedTaskBaseBranch(task: Task | null | undefined): string | null {
+  return nonEmptyString(task?.metadata["base_branch"]);
+}
+
 function nextTaskId(core: Core): string {
   const state = core.getState();
   const ids = Object.keys(state.tasks).map((id) => parseInt(id, 10)).filter((n) => !Number.isNaN(n));
@@ -1221,13 +1235,26 @@ function handleCreateTask(
     const taskId = nextTaskId(core);
     let parentId: TaskId | null = b.parentId ?? null;
     let rootId = taskId;
+    let parentTask: Task | null = null;
 
     if (parentId) {
-      const parent = core.getTask(parentId);
-      if (parent) {
-        rootId = parent.rootId;
+      parentTask = core.getTask(parentId);
+      if (parentTask) {
+        rootId = parentTask.rootId;
       }
     }
+
+    const repo = nonEmptyString(b.repo) ?? resolvedTaskRepo(parentTask, config);
+    if (!repo) {
+      return {
+        status: 422,
+        body: {
+          error: "repo_required",
+          message: "Task creation requires explicit repo metadata. Provide repo or create under a repo-bound parent task.",
+        },
+      };
+    }
+    const baseBranch = nonEmptyString(b.baseBranch ?? b.base_branch) ?? resolvedTaskBaseBranch(parentTask);
 
     // Apply routing overrides
     let assignee = b.assignee ?? null;
@@ -1285,8 +1312,8 @@ function handleCreateTask(
         consulted: b.consulted ?? null,
         priority: b.priority ?? "medium",
         informed: b.informed ?? null,
-        repo: b.repo ?? null,
-        base_branch: b.baseBranch ?? b.base_branch ?? null,
+        repo,
+        base_branch: baseBranch,
         createdBy: "http-api",
         createdAt: new Date().toISOString(),
         // Phase 3 guardrail: auto-set planRequired for high/critical tasks
@@ -2536,11 +2563,15 @@ function handleDecomposeCommit(
       }
 
       const parentPriority = (task.metadata["priority"] as string | undefined) ?? "medium";
+      const parentRepo = resolvedTaskRepo(task, config);
+      const parentBaseBranch = resolvedTaskBaseBranch(task);
       const metadata: Record<string, unknown> = {};
       if (child.assignee) metadata["assignee"] = child.assignee;
       if (child.reviewer) metadata["reviewer"] = child.reviewer;
       const childPriority = ("priority" in child ? (child as { priority?: string }).priority : undefined) ?? "medium";
       metadata["priority"] = maxPriority(parentPriority, childPriority);
+      if (parentRepo) metadata["repo"] = parentRepo;
+      if (parentBaseBranch) metadata["base_branch"] = parentBaseBranch;
 
       childSpecs.push({
         taskId: childId,
@@ -2780,11 +2811,15 @@ function handleDecompose(
       }
 
       const parentPriority = (task.metadata["priority"] as string | undefined) ?? "medium";
+      const parentRepo = resolvedTaskRepo(task, config);
+      const parentBaseBranch = resolvedTaskBaseBranch(task);
       const metadata: Record<string, unknown> = {};
       if (child.assignee) metadata["assignee"] = child.assignee;
       if (child.reviewer) metadata["reviewer"] = child.reviewer;
       const childPriority = ("priority" in child ? (child as { priority?: string }).priority : undefined) ?? "medium";
       metadata["priority"] = maxPriority(parentPriority, childPriority);
+      if (parentRepo) metadata["repo"] = parentRepo;
+      if (parentBaseBranch) metadata["base_branch"] = parentBaseBranch;
 
       childSpecs.push({
         taskId: childId,

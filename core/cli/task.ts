@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -286,6 +287,79 @@ function clearTaskContextFile(): void {
   if (filePath && fs.existsSync(filePath)) {
     fs.unlinkSync(filePath);
   }
+}
+
+function inferRepoFromGit(startDir: string): string | null {
+  try {
+    const commonDir = execFileSync(
+      "git",
+      ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+      {
+        cwd: startDir,
+        encoding: "utf-8",
+        timeout: 30_000,
+        stdio: ["ignore", "pipe", "ignore"],
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+        },
+      },
+    ).trim();
+
+    if (!commonDir) return null;
+    if (path.basename(commonDir) === ".git") {
+      return path.dirname(commonDir);
+    }
+
+    const topLevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: startDir,
+      encoding: "utf-8",
+      timeout: 30_000,
+      stdio: ["ignore", "pipe", "ignore"],
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+      },
+    }).trim();
+    return topLevel || null;
+  } catch {
+    return null;
+  }
+}
+
+function inferTaskCreationRepo(): string | null {
+  const { context } = readTaskContext();
+  const cwdRepo = inferRepoFromGit(process.cwd());
+  const journalRepo = context?.journalPath ? inferRepoFromGit(context.journalPath) : null;
+  const codeRepo = context?.codeWorktree ? inferRepoFromGit(context.codeWorktree) : null;
+
+  if (cwdRepo && journalRepo && codeRepo && cwdRepo === journalRepo) {
+    return codeRepo;
+  }
+
+  return cwdRepo ?? codeRepo;
+}
+
+function resolveTaskCreationRepo(flags: Record<string, FlagValue>, commandName: "create" | "do" | "log"): string | undefined {
+  const explicitRepo = getFlagString(flags, "repo")?.trim();
+  if (explicitRepo) {
+    return path.resolve(explicitRepo);
+  }
+
+  const inferredRepo = inferTaskCreationRepo();
+  if (inferredRepo) {
+    return inferredRepo;
+  }
+
+  const parent = getFlagString(flags, "parent")?.trim();
+  if (parent) {
+    return undefined;
+  }
+
+  throw new CliError(
+    `Cannot ${commandName} task without repo metadata. Run inside the target repo, pass --repo <path>, or use --parent <id> to inherit from the parent task.`,
+    1,
+  );
 }
 
 // --- Active task file: ~/.taskcore/active/{agent-id}.json ---
@@ -1203,7 +1277,8 @@ async function cmdDo(argv: string[], jsonMode: boolean): Promise<void> {
   const priority = getFlagString(flags, "priority");
   const reviewer = getFlagString(flags, "reviewer");
   const informed = getFlagList(flags, "informed");
-  const repo = getFlagString(flags, "repo");
+  const repo = resolveTaskCreationRepo(flags, "do");
+  const baseBranch = getFlagString(flags, "base-branch");
   const dependsOn = parseDependsOn(flags);
   const parent = getFlagString(flags, "parent");
 
@@ -1212,6 +1287,7 @@ async function cmdDo(argv: string[], jsonMode: boolean): Promise<void> {
   if (reviewer) body["reviewer"] = reviewer;
   if (informed.length > 0) body["informed"] = informed;
   if (repo) body["repo"] = repo;
+  if (baseBranch) body["baseBranch"] = baseBranch;
   if (dependsOn.length > 0) body["dependsOn"] = dependsOn;
   if (parent) body["parentId"] = normalizeTaskId(parent);
 
@@ -1289,16 +1365,24 @@ async function cmdDo(argv: string[], jsonMode: boolean): Promise<void> {
 
 async function cmdLog(argv: string[], jsonMode: boolean): Promise<void> {
   const agentId = requireAgentId();
-  const { positionals } = parseFlags(argv);
+  const { positionals, flags } = parseFlags(argv);
   const title = ensureText(positionals[0], "title");
   const evidence = ensureText(positionals.slice(1).join(" ") || undefined, "evidence (second argument)");
+  const repo = resolveTaskCreationRepo(flags, "log");
+  const baseBranch = getFlagString(flags, "base-branch");
+  const parent = getFlagString(flags, "parent");
 
   // Step 1: Create task (skip analysis → execution.ready)
-  const createResponse = await apiRequest("POST", "/tasks", {
+  const createBody: Record<string, unknown> = {
     title,
     description: evidence,
     skipAnalysis: true,
-  });
+  };
+  if (repo) createBody["repo"] = repo;
+  if (baseBranch) createBody["baseBranch"] = baseBranch;
+  if (parent) createBody["parentId"] = normalizeTaskId(parent);
+
+  const createResponse = await apiRequest("POST", "/tasks", createBody);
   const taskId = getString(createResponse, "taskId", "");
   if (!taskId) throw new CliError("Failed to create task: no taskId returned.", 2);
 
@@ -1341,7 +1425,7 @@ async function cmdCreate(argv: string[], jsonMode: boolean): Promise<void> {
   const priority = getFlagString(flags, "priority");
   const informed = getFlagList(flags, "informed");
   const dependsOn = parseDependsOn(flags);
-  const repo = getFlagString(flags, "repo");
+  const repo = resolveTaskCreationRepo(flags, "create");
   const baseBranch = getFlagString(flags, "base-branch");
   const parent = getFlagString(flags, "parent");
   const skipAnalysis = getFlagBool(flags, "skip-analysis");
@@ -2714,6 +2798,7 @@ const subcommandHelp: Record<string, string> = {
     "  --reviewer <agent>     Set reviewer (submit sends for review)",
     "  --informed <ids>       Comma-separated agents to notify on completion",
     "  --repo <repo>          Repository for this task",
+    "  --base-branch <branch> Base branch for code worktree",
     "  --depends-on <ids>     Comma-separated task IDs this depends on",
     "  --parent <id>          Parent task ID",
     "",
@@ -2721,10 +2806,15 @@ const subcommandHelp: Record<string, string> = {
   ].join("\n"),
 
   log: [
-    "task log <title> <evidence>",
+    "task log <title> <evidence> [options]",
     "",
     "Record work that already happened. Creates a task and immediately",
     "marks it done. Single command for retroactive tracking.",
+    "",
+    "Options:",
+    "  --repo <repo>          Repository for this task",
+    "  --base-branch <branch> Base branch for code worktree",
+    "  --parent <id>          Parent task ID",
     "",
     "Example: task log \"Fixed login redirect\" \"Updated auth.ts to handle callback URL\"",
   ].join("\n"),
