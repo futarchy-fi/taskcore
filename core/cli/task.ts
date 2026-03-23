@@ -25,6 +25,8 @@ process.stdout.on("error", (err: NodeJS.ErrnoException) => {
 const PORT = Number.parseInt(process.env["ORCHESTRATOR_PORT"] ?? "18800", 10);
 const BASE_URL = `http://127.0.0.1:${Number.isFinite(PORT) ? PORT : 18800}`;
 const ACTIVE_DIR = path.join(os.homedir(), ".taskcore", "active");
+const TASK_CONTEXT_DIR = ".task";
+const TASK_CONTEXT_FILE = "context.json";
 
 interface ApiResponse<T = unknown> {
   status: number;
@@ -120,6 +122,14 @@ function normalizeTaskId(raw: string): string {
   const match = trimmed.match(/^T(\d+)$/i);
   if (match) return match[1]!;
   return trimmed;
+}
+
+function taskContextPath(root: string): string {
+  return path.join(root, TASK_CONTEXT_DIR, TASK_CONTEXT_FILE);
+}
+
+function legacyTaskContextPath(root: string): string {
+  return path.join(root, TASK_CONTEXT_DIR);
 }
 
 function parseFlags(argv: string[]): ParsedFlags {
@@ -222,10 +232,16 @@ function findTaskFile(startDir: string): string | null {
   let current = path.resolve(startDir);
 
   while (true) {
-    const candidate = path.join(current, ".task");
+    const candidate = taskContextPath(current);
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
       return candidate;
     }
+
+    const legacyCandidate = legacyTaskContextPath(current);
+    if (fs.existsSync(legacyCandidate) && fs.statSync(legacyCandidate).isFile()) {
+      return legacyCandidate;
+    }
+
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
@@ -278,7 +294,12 @@ function writeTaskContext(taskContext: TaskContext, roots: string[]): void {
   for (const root of roots) {
     if (!root) continue;
     fs.mkdirSync(root, { recursive: true });
-    fs.writeFileSync(path.join(root, ".task"), content, "utf-8");
+    const legacyPath = legacyTaskContextPath(root);
+    if (fs.existsSync(legacyPath) && fs.statSync(legacyPath).isFile()) {
+      fs.unlinkSync(legacyPath);
+    }
+    fs.mkdirSync(path.join(root, TASK_CONTEXT_DIR), { recursive: true });
+    fs.writeFileSync(taskContextPath(root), content, "utf-8");
   }
 }
 
@@ -2842,7 +2863,7 @@ const subcommandHelp: Record<string, string> = {
     "task claim <id>",
     "",
     "Claim a task and receive workspace info. Requires TASKCORE_AGENT_ID.",
-    "Writes a .task context file to the worktree root.",
+    "Writes a .task/context.json file to the worktree root.",
   ].join("\n"),
 
   release: [
@@ -2991,7 +3012,7 @@ const subcommandHelp: Record<string, string> = {
   worktree: [
     "task worktree",
     "",
-    "Show journal and code worktree paths from the .task context file.",
+    "Show journal and code worktree paths from the .task/context.json file.",
   ].join("\n"),
 
   revive: [

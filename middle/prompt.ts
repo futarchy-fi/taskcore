@@ -7,6 +7,7 @@ import type { Config } from "./config.js";
 import {
   getJournalContent,
   getFailureSummaries,
+  taskArtifactDir,
 } from "./journal.js";
 import { getWorktreePath } from "./worktree.js";
 
@@ -15,6 +16,7 @@ import { getWorktreePath } from "./worktree.js";
 // ---------------------------------------------------------------------------
 
 export interface PromptOverrides {
+  journalPath?: string | null;
   journalWorktreePath?: string | null;
   codeWorktreePath?: string | null;
 }
@@ -38,6 +40,57 @@ export function buildPrompt(
     return buildReviewPrompt(core, task, config);
   }
   return buildWorkPrompt(core, task, config, overrides);
+}
+
+function resolvedTaskRepo(config: Config, task: Task | null | undefined): string | null {
+  const explicitRepo = task?.metadata["repo"];
+  if (typeof explicitRepo === "string" && explicitRepo.trim()) {
+    return explicitRepo.trim();
+  }
+  const defaultRepo = (config.defaultCodeRepo ?? "").trim();
+  return defaultRepo ? defaultRepo : null;
+}
+
+function journalRepoCandidates(config: Config, task: Task | null | undefined): string[] {
+  const candidates: string[] = [];
+  const repoPath = resolvedTaskRepo(config, task);
+  if (repoPath) candidates.push(repoPath);
+  if (!candidates.includes(config.journalRepoPath)) {
+    candidates.push(config.journalRepoPath);
+  }
+  return candidates;
+}
+
+function journalContentForTask(
+  config: Config,
+  task: Task | null | undefined,
+  taskId: string,
+): string | null {
+  for (const repoPath of journalRepoCandidates(config, task)) {
+    const content = getJournalContent(repoPath, taskId);
+    if (content !== null) {
+      return content;
+    }
+  }
+  return null;
+}
+
+function siblingFailureSummariesForTask(
+  config: Config,
+  task: Task,
+): Array<{ taskId: string; content: string }> {
+  const seen = new Set<string>();
+  const results: Array<{ taskId: string; content: string }> = [];
+
+  for (const repoPath of journalRepoCandidates(config, task)) {
+    for (const entry of getFailureSummaries(repoPath, task.id)) {
+      if (seen.has(entry.taskId)) continue;
+      seen.add(entry.taskId);
+      results.push(entry);
+    }
+  }
+
+  return results;
 }
 
 // ---------------------------------------------------------------------------
@@ -98,9 +151,10 @@ function buildWorkPrompt(core: Core, task: Task, config: Config, overrides?: Pro
   }
 
   // Parent context (if task has a parent, load the parent's journal)
-  const parentId = task.metadata["parentId"] as string | undefined;
+  const parentId = task.parentId ?? (task.metadata["parentId"] as string | undefined);
   if (parentId) {
-    const parentJournal = getJournalContent(config.journalRepoPath, parentId);
+    const parent = core.getTask(parentId);
+    const parentJournal = journalContentForTask(config, parent, parentId);
     if (parentJournal) {
       sections.push("## Parent Context");
       sections.push("");
@@ -117,7 +171,7 @@ function buildWorkPrompt(core: Core, task: Task, config: Config, overrides?: Pro
   }
 
   // Sibling failure summaries (from unmerged branches of the same task)
-  const siblingFailures = getFailureSummaries(config.journalRepoPath, task.id);
+  const siblingFailures = siblingFailureSummariesForTask(config, task);
   if (siblingFailures.length > 0) {
     sections.push("## Sibling Failures");
     sections.push("");
@@ -140,14 +194,16 @@ function buildWorkPrompt(core: Core, task: Task, config: Config, overrides?: Pro
   }
 
   // Workspace paths — use actual worktree paths when available
-  const journalBase = overrides?.journalWorktreePath
-    ?? getWorktreePath(config.worktreeBaseDir, task.id, "journal");
-  const journalPath = `${journalBase}/tasks/T${task.id}/`;
-  const hasRepo = !!(task.metadata["repo"] || config.defaultCodeRepo);
   const codeWorktree = overrides?.codeWorktreePath
-    ?? (hasRepo
+    ?? (resolvedTaskRepo(config, task)
       ? getWorktreePath(config.worktreeBaseDir, task.id, "code")
       : null);
+  const journalPath = overrides?.journalPath
+    ?? (overrides?.journalWorktreePath
+      ? `${path.join(overrides.journalWorktreePath, "tasks", `T${task.id}`)}${path.sep}`
+      : codeWorktree
+        ? `${path.join(codeWorktree, taskArtifactDir(task.id))}${path.sep}`
+        : `${path.join(getWorktreePath(config.worktreeBaseDir, task.id, "journal"), "tasks", `T${task.id}`)}${path.sep}`);
 
   sections.push("## Your Workspace");
   sections.push("");
@@ -242,7 +298,7 @@ function buildReviewPrompt(core: Core, task: Task, config: Config): string {
   }
 
   // Journal content from the task's branch
-  const journalContent = getJournalContent(config.journalRepoPath, task.id);
+  const journalContent = journalContentForTask(config, task, task.id);
   if (journalContent) {
     sections.push("## Agent Journal");
     sections.push("");
@@ -257,7 +313,7 @@ function buildReviewPrompt(core: Core, task: Task, config: Config): string {
   }
 
   // Code changes — prefer worktree branch diff, fall back to colony diff
-  const targetRepo = (task.metadata["repo"] as string | undefined) || config.defaultCodeRepo || undefined;
+  const targetRepo = resolvedTaskRepo(config, task) ?? undefined;
   const diff = targetRepo
     ? getTaskDiff(task, targetRepo)
     : getTaskDiff(task, config.workspaceDir);

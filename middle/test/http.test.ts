@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
 import * as http from "node:http";
+import { execFileSync } from "node:child_process";
 import { test, describe, beforeEach, afterEach } from "node:test";
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -20,7 +20,6 @@ let dbPath: string;
 let tmpDir: string;
 let port: number;
 let config: Config;
-let defaultRepoPath: string;
 
 function request(
   method: string,
@@ -61,7 +60,7 @@ function request(
 async function setup(): Promise<void> {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskcore-test-"));
   dbPath = path.join(tmpDir, "test.db");
-  port = 18800 + Math.floor(Math.random() * 1000);
+  port = 0;
   const journalRepoPath = path.join(tmpDir, "journal");
   const worktreeBaseDir = path.join(tmpDir, "worktrees");
   const workspaceDir = path.join(tmpDir, "workspace");
@@ -78,8 +77,6 @@ async function setup(): Promise<void> {
     ],
   }, null, 2));
   initJournalRepo(journalRepoPath);
-  defaultRepoPath = path.join(tmpDir, "default-code-repo");
-  initRepo(defaultRepoPath);
 
   core = new OrchestrationCore({
     dbPath,
@@ -95,13 +92,20 @@ async function setup(): Promise<void> {
     workspaceDir,
     journalRepoPath,
     worktreeBaseDir,
+    defaultCodeRepo: "",
     runtimeFile: "",
-    defaultCodeRepo: defaultRepoPath,
   };
 
   server = createHttpServer(core, config);
   await new Promise<void>((resolve) => {
-    server.listen(port, "127.0.0.1", resolve);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("failed to bind ephemeral test port");
+      }
+      port = address.port;
+      resolve();
+    });
   });
 }
 
@@ -125,31 +129,6 @@ function initRepo(repoPath: string): void {
   execFileSync("git", ["commit", "-m", "init"], { cwd: repoPath, stdio: "ignore" });
 }
 
-function createTaskBranchCommit(repoPath: string, branch: string): void {
-  execFileSync("git", ["checkout", "-b", branch], { cwd: repoPath, stdio: "ignore" });
-  const safeName = branch.replace(/[^a-zA-Z0-9]+/g, "-");
-  fs.writeFileSync(path.join(repoPath, `${safeName}.md`), `${branch}\n`, "utf-8");
-  execFileSync("git", ["add", "."], { cwd: repoPath, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", `prepare ${branch}`], { cwd: repoPath, stdio: "ignore" });
-  execFileSync("git", ["checkout", "main"], { cwd: repoPath, stdio: "ignore" });
-}
-
-function withDefaultRepo(body: Record<string, unknown>): Record<string, unknown> {
-  return { repo: defaultRepoPath, ...body };
-}
-
-async function clearTaskRepoMetadata(taskId: string): Promise<void> {
-  const res = await request("POST", `/tasks/${taskId}/events`, {
-    type: "MetadataUpdated",
-    taskId,
-    ts: Date.now(),
-    patch: { repo: null, base_branch: null },
-    reason: "simulate legacy repo-less parent",
-    source: { type: "middle", id: "test" },
-  });
-  assert.equal(res.status, 200);
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -167,13 +146,13 @@ describe("HTTP API", () => {
   });
 
   test("POST /tasks creates a task", async () => {
-    const res = await request("POST", "/tasks", withDefaultRepo({
+    const res = await request("POST", "/tasks", {
       title: "Test task",
       description: "A test description",
       assignee: "coder",
       reviewer: "overseer",
       priority: "high",
-    }));
+    });
     assert.equal(res.status, 201);
     const body = res.body as Record<string, unknown>;
     assert.equal(body["taskId"], "1");
@@ -181,11 +160,11 @@ describe("HTTP API", () => {
   });
 
   test("GET /tasks/:id returns the task", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Test task",
       description: "A test description",
       assignee: "coder",
-    }));
+    });
 
     const res = await request("GET", "/tasks/1");
     assert.equal(res.status, 200);
@@ -200,11 +179,11 @@ describe("HTTP API", () => {
   });
 
   test("GET /tasks/:id/events returns events for existing task", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Events task",
       description: "Task with events",
       assignee: "coder",
-    }));
+    });
 
     const leaseRes = await request("POST", "/tasks/1/events", {
       type: "LeaseGranted",
@@ -240,8 +219,8 @@ describe("HTTP API", () => {
   });
 
   test("GET /tasks lists all tasks", async () => {
-    await request("POST", "/tasks", withDefaultRepo({ title: "T1", description: "D1" }));
-    await request("POST", "/tasks", withDefaultRepo({ title: "T2", description: "D2" }));
+    await request("POST", "/tasks", { title: "T1", description: "D1" });
+    await request("POST", "/tasks", { title: "T2", description: "D2" });
 
     const res = await request("GET", "/tasks");
     assert.equal(res.status, 200);
@@ -250,11 +229,11 @@ describe("HTTP API", () => {
   });
 
   test("GET /dispatchable lists dispatchable tasks", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Ready task",
       description: "Should be dispatchable",
       assignee: "coder",
-    }));
+    });
 
     const res = await request("GET", "/dispatchable");
     assert.equal(res.status, 200);
@@ -267,50 +246,18 @@ describe("HTTP API", () => {
     assert.equal(res.status, 400);
   });
 
-  test("POST /tasks rejects missing repo even when a default repo is configured", async () => {
-    const res = await request("POST", "/tasks", {
-      title: "Missing repo",
-      description: "Should fail closed",
-    });
-    assert.equal(res.status, 422);
-    const body = res.body as { error: string; message: string };
-    assert.equal(body.error, "repo_required");
-    assert.match(body.message, /explicit repo metadata/i);
-  });
-
-  test("POST /tasks rejects child creation when the parent lacks explicit repo metadata", async () => {
-    const parentRes = await request("POST", "/tasks", withDefaultRepo({
-      title: "Legacy parent",
-      description: "Will have repo metadata cleared",
-      baseBranch: "release/1.0",
-    }));
-    assert.equal(parentRes.status, 201);
-
-    await clearTaskRepoMetadata("1");
-
-    const childRes = await request("POST", "/tasks", {
-      title: "Legacy child",
-      description: "Should not inherit the daemon default repo",
-      parentId: "1",
-    });
-    assert.equal(childRes.status, 422);
-    const body = childRes.body as { error: string; message: string };
-    assert.equal(body.error, "repo_required");
-    assert.match(body.message, /repo-bound parent task/i);
-  });
-
   test("404 for unknown routes", async () => {
     const res = await request("GET", "/not-a-route");
     assert.equal(res.status, 404);
   });
 
   test("PATCH /tasks/:id/metadata updates priority", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Metadata test",
       description: "Test metadata update",
       assignee: "coder",
       priority: "low",
-    }));
+    });
 
     const res = await request("PATCH", "/tasks/1/metadata", {
       priority: "critical",
@@ -324,11 +271,11 @@ describe("HTTP API", () => {
   });
 
   test("PATCH /tasks/:id/metadata updates assignee", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Reassign test",
       description: "Test assignee change",
       assignee: "coder",
-    }));
+    });
 
     const res = await request("PATCH", "/tasks/1/metadata", {
       assignee: "analyst",
@@ -340,10 +287,10 @@ describe("HTTP API", () => {
   });
 
   test("PATCH /tasks/:id/metadata rejects invalid priority", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Bad priority test",
       description: "Invalid priority value",
-    }));
+    });
 
     const res = await request("PATCH", "/tasks/1/metadata", {
       priority: "super-urgent",
@@ -359,11 +306,11 @@ describe("HTTP API", () => {
   });
 
   test("POST /tasks rejects unknown assignee", async () => {
-    const res = await request("POST", "/tasks", withDefaultRepo({
+    const res = await request("POST", "/tasks", {
       title: "Bad assignee test",
       description: "Unknown agent",
       assignee: "nonexistent-agent",
-    }));
+    });
     assert.equal(res.status, 422);
     const body = res.body as { error: string; message: string };
     assert.equal(body.error, "invalid_role");
@@ -371,10 +318,10 @@ describe("HTTP API", () => {
   });
 
   test("PATCH /tasks/:id/metadata rejects unknown assignee", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Valid task",
       description: "Will try to update with bad assignee",
-    }));
+    });
 
     const res = await request("PATCH", "/tasks/1/metadata", {
       assignee: "ghost-agent",
@@ -385,11 +332,11 @@ describe("HTTP API", () => {
   });
 
   test("PATCH /tasks/:id/metadata allows null assignee (remove)", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Null assignee test",
       description: "Should allow null to remove",
       assignee: "coder",
-    }));
+    });
 
     const res = await request("PATCH", "/tasks/1/metadata", {
       assignee: null,
@@ -399,10 +346,10 @@ describe("HTTP API", () => {
   });
 
   test("PATCH /tasks/:id/metadata rejects empty patch", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Empty patch test",
       description: "No fields to update",
-    }));
+    });
 
     const res = await request("PATCH", "/tasks/1/metadata", {
       reason: "Just a reason, no changes",
@@ -411,16 +358,14 @@ describe("HTTP API", () => {
   });
 
   test("full lifecycle: create → auto-analysis → dispatch → review → done", async () => {
-    createTaskBranchCommit(defaultRepoPath, "task/T1");
-
     // Create task
-    const createRes = await request("POST", "/tasks", withDefaultRepo({
+    const createRes = await request("POST", "/tasks", {
       title: "Lifecycle test",
       description: "Full lifecycle",
       assignee: "coder",
       reviewer: "overseer",
       skipAnalysis: true,
-    }));
+    });
     assert.equal(createRes.status, 201);
 
     // Task should be in execution.ready (skipAnalysis=true)
@@ -509,21 +454,25 @@ describe("HTTP API", () => {
     assert.equal(finalTask.terminal, "done");
   });
 
-  test("claim creates workspace context and journal endpoints append/read", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+  test("claim creates legacy journal workspace and journal endpoints append/read", async () => {
+    await request("POST", "/tasks", {
       title: "Claim workspace test",
       description: "Verify claim returns workspace and journal routes work",
       assignee: "coder",
-    }));
+    });
 
     const claimRes = await request("POST", "/tasks/1/claim", {
       agentId: "coder",
       source: "test",
     });
     assert.equal(claimRes.status, 200);
-    const claimBody = claimRes.body as { workspace?: { journalPath?: string | null } };
+    const claimBody = claimRes.body as {
+      workspace?: { journalPath?: string | null; journalWorktree?: string | null };
+    };
     assert.ok(claimBody.workspace);
     assert.ok(claimBody.workspace?.journalPath);
+    assert.ok(claimBody.workspace?.journalWorktree);
+    assert.match(claimBody.workspace?.journalPath ?? "", /journal-T1[\/]tasks[\/]T1[\/]$/);
 
     const writeRes = await request("POST", "/tasks/1/journal", {
       entry: "Starting implementation",
@@ -536,16 +485,15 @@ describe("HTTP API", () => {
     assert.ok(readBody.content.includes("Starting implementation"));
   });
 
-  test("claim falls back to repo HEAD when requested base branch is missing", async () => {
+  test("repo-backed claim stores journals under code worktree .task/T{id}", async () => {
     const repoPath = path.join(tmpDir, "code-repo");
     initRepo(repoPath);
 
     await request("POST", "/tasks", {
-      title: "Claim fallback test",
-      description: "Claim should still create a code worktree when base branch is missing",
+      title: "Repo-backed journal workspace",
+      description: "Journal artifacts should live in the code worktree",
       assignee: "coder",
       repo: repoPath,
-      baseBranch: "missing-base",
       skipAnalysis: true,
     });
 
@@ -556,59 +504,72 @@ describe("HTTP API", () => {
     assert.equal(claimRes.status, 200);
 
     const claimBody = claimRes.body as {
-      workspace?: { codeWorktree?: string | null };
-      warnings?: string[];
+      workspace?: {
+        journalPath?: string | null;
+        journalWorktree?: string | null;
+        codeWorktree?: string | null;
+      };
     };
-    assert.ok(claimBody.workspace?.codeWorktree);
-    assert.deepEqual(claimBody.warnings ?? [], []);
-
-    const codeWorktree = claimBody.workspace?.codeWorktree!;
-    assert.equal(fs.existsSync(codeWorktree), true);
+    const codeWorktree = claimBody.workspace?.codeWorktree;
+    assert.ok(codeWorktree);
+    assert.equal(claimBody.workspace?.journalWorktree ?? null, null);
     assert.equal(
-      execFileSync("git", ["branch", "--show-current"], { cwd: codeWorktree, encoding: "utf-8" }).trim(),
-      "task/T1",
+      claimBody.workspace?.journalPath,
+      `${path.join(codeWorktree!, ".task", "T1")}${path.sep}`,
     );
-    assert.equal(fs.existsSync(path.join(codeWorktree, "README.md")), true);
+
+    fs.writeFileSync(path.join(codeWorktree!, "scratch.txt"), "left uncommitted\n", "utf-8");
+
+    const writeRes = await request("POST", "/tasks/1/journal", {
+      entry: "Repo-backed progress note",
+    });
+    assert.equal(writeRes.status, 200);
+
+    const journalFile = path.join(codeWorktree!, ".task", "T1", "journal.md");
+    assert.equal(fs.existsSync(journalFile), true);
+    assert.ok(fs.readFileSync(journalFile, "utf-8").includes("Repo-backed progress note"));
+
+    const readRes = await request("GET", "/tasks/1/journal");
+    assert.equal(readRes.status, 200);
+    const readBody = readRes.body as { content: string };
+    assert.ok(readBody.content.includes("Repo-backed progress note"));
+
+    const lastCommit = execFileSync("git", ["show", "--stat", "--format=", "HEAD"], {
+      cwd: codeWorktree!,
+      encoding: "utf-8",
+    });
+    assert.ok(lastCommit.includes(path.join(".task", "T1", "journal.md")));
+    assert.equal(lastCommit.includes("context.json"), false);
+    assert.equal(lastCommit.includes("scratch.txt"), false);
   });
 
-  test("POST /tasks inherits repo and base_branch from the parent task", async () => {
-    const parentRepoPath = path.join(tmpDir, "parent-repo");
-    initRepo(parentRepoPath);
+  test("claim refreshes stale .task metadata into .task/context.json in an existing code worktree", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
 
-    const parentRes = await request("POST", "/tasks", {
-      title: "Parent task",
-      description: "Carries repo metadata",
-      repo: parentRepoPath,
-      baseBranch: "release/1.0",
-    });
-    assert.equal(parentRes.status, 201);
-
-    const childRes = await request("POST", "/tasks", {
-      title: "Child task",
-      description: "Should inherit repo metadata",
-      parentId: "1",
-    });
-    assert.equal(childRes.status, 201);
-
-    const taskRes = await request("GET", "/tasks/2");
-    assert.equal(taskRes.status, 200);
-    const task = (taskRes.body as { task: { metadata: Record<string, unknown> } }).task;
-    assert.equal(task.metadata["repo"], parentRepoPath);
-    assert.equal(task.metadata["base_branch"], "release/1.0");
-  });
-
-  test("POST /tasks/:id/decompose inherits parent repo and base_branch metadata", async () => {
-    const parentRepoPath = path.join(tmpDir, "decompose-repo");
-    initRepo(parentRepoPath);
-
-    const createRes = await request("POST", "/tasks", {
-      title: "Decompose parent",
-      description: "Children should inherit repo metadata",
-      repo: parentRepoPath,
-      baseBranch: "release/1.0",
+    await request("POST", "/tasks", {
+      title: "Refresh stale context",
+      description: "Existing worktree context should be overwritten on claim",
       assignee: "coder",
+      repo: repoPath,
+      skipAnalysis: true,
     });
-    assert.equal(createRes.status, 201);
+
+    const codeWorktree = path.join(config.worktreeBaseDir, "code-T1");
+    execFileSync("git", ["worktree", "add", "-b", "task/T1", codeWorktree, "main"], {
+      cwd: repoPath,
+      stdio: "ignore",
+    });
+    fs.writeFileSync(path.join(codeWorktree, ".task"), JSON.stringify({
+      taskId: "2123",
+      phase: "execution",
+      fenceToken: 1,
+      sessionId: "stale-session",
+      journalPath: "/tmp/stale/",
+      codeWorktree,
+      claimedAt: 1,
+      reviewNotes: [],
+    }, null, 2) + "\n", "utf-8");
 
     const claimRes = await request("POST", "/tasks/1/claim", {
       agentId: "coder",
@@ -616,37 +577,34 @@ describe("HTTP API", () => {
     });
     assert.equal(claimRes.status, 200);
 
-    const decomposeRes = await request("POST", "/tasks/1/decompose", {
-      approach: "Split implementation and keep repo bindings",
-      children: [
-        {
-          title: "Child task",
-          description: "Child inherits repo metadata",
-          costAllocation: 10,
-        },
-      ],
-    });
-    assert.equal(decomposeRes.status, 200);
-
-    const childRes = await request("GET", "/tasks/2");
-    assert.equal(childRes.status, 200);
-    const child = (childRes.body as { task: { metadata: Record<string, unknown> } }).task;
-    assert.equal(child.metadata["repo"], parentRepoPath);
-    assert.equal(child.metadata["base_branch"], "release/1.0");
+    const claimBody = claimRes.body as {
+      sessionId: string;
+      fenceToken: number;
+      workspace?: { journalPath?: string | null; codeWorktree?: string | null };
+    };
+    const taskContextDir = path.join(codeWorktree, ".task");
+    const taskContextFile = path.join(taskContextDir, "context.json");
+    assert.equal(fs.statSync(taskContextDir).isDirectory(), true);
+    assert.equal(fs.existsSync(taskContextFile), true);
+    const dotask = JSON.parse(fs.readFileSync(taskContextFile, "utf-8")) as Record<string, unknown>;
+    assert.equal(dotask["taskId"], "1");
+    assert.equal(dotask["sessionId"], claimBody.sessionId);
+    assert.equal(dotask["fenceToken"], claimBody.fenceToken);
+    assert.equal(dotask["journalPath"], claimBody.workspace?.journalPath);
+    assert.equal(dotask["codeWorktree"], claimBody.workspace?.codeWorktree);
   });
 
-  test("POST /tasks/:id/decompose/add-child rejects repo-less legacy parents", async () => {
-    const parentRepoPath = path.join(tmpDir, "legacy-add-child-repo");
-    initRepo(parentRepoPath);
+  test("status done cleans up repo-backed code worktrees without creating journal worktrees", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
 
-    const createRes = await request("POST", "/tasks", {
-      title: "Legacy add-child parent",
-      description: "Pending decomposition should fail closed without parent repo metadata",
-      repo: parentRepoPath,
-      baseBranch: "release/1.0",
+    await request("POST", "/tasks", {
+      title: "Cleanup worktrees",
+      description: "Terminal tasks should remove their worktrees",
       assignee: "coder",
+      repo: repoPath,
+      skipAnalysis: true,
     });
-    assert.equal(createRes.status, 201);
 
     const claimRes = await request("POST", "/tasks/1/claim", {
       agentId: "coder",
@@ -654,115 +612,42 @@ describe("HTTP API", () => {
     });
     assert.equal(claimRes.status, 200);
 
-    const startRes = await request("POST", "/tasks/1/decompose/start");
-    assert.equal(startRes.status, 200);
+    const claimBody = claimRes.body as {
+      workspace?: {
+        journalPath?: string | null;
+        journalWorktree?: string | null;
+        codeWorktree?: string | null;
+      };
+    };
+    const codeWorktree = claimBody.workspace?.codeWorktree;
+    const journalWorktree = claimBody.workspace?.journalWorktree;
+    assert.ok(codeWorktree);
+    assert.equal(journalWorktree ?? null, null);
+    assert.equal(
+      claimBody.workspace?.journalPath,
+      `${path.join(codeWorktree!, ".task", "T1")}${path.sep}`,
+    );
 
-    await clearTaskRepoMetadata("1");
+    fs.writeFileSync(path.join(codeWorktree!, "feature.txt"), "done\n", "utf-8");
+    execFileSync("git", ["add", "feature.txt"], { cwd: codeWorktree!, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "task work"], { cwd: codeWorktree!, stdio: "ignore" });
 
-    const addRes = await request("POST", "/tasks/1/decompose/add-child", {
-      title: "Child task",
-      description: "Should fail before staging child",
-      costAllocation: 10,
+    const doneRes = await request("POST", "/tasks/1/status", {
+      status: "done",
+      evidence: "Work completed",
     });
-    assert.equal(addRes.status, 422);
-    const body = addRes.body as { error: string; message: string };
-    assert.equal(body.error, "repo_required");
-    assert.match(body.message, /missing explicit repo metadata/i);
-  });
-
-  test("POST /tasks/:id/decompose/commit inherits parent repo and base_branch metadata", async () => {
-    const parentRepoPath = path.join(tmpDir, "decompose-commit-repo");
-    initRepo(parentRepoPath);
-
-    const createRes = await request("POST", "/tasks", {
-      title: "Decompose commit parent",
-      description: "Children should inherit repo metadata during incremental commit",
-      repo: parentRepoPath,
-      baseBranch: "release/1.0",
-      assignee: "coder",
-    });
-    assert.equal(createRes.status, 201);
-
-    const claimRes = await request("POST", "/tasks/1/claim", {
-      agentId: "coder",
-      source: "test",
-    });
-    assert.equal(claimRes.status, 200);
-
-    const startRes = await request("POST", "/tasks/1/decompose/start");
-    assert.equal(startRes.status, 200);
-
-    const addRes = await request("POST", "/tasks/1/decompose/add-child", {
-      title: "Child task",
-      description: "Child inherits repo metadata",
-      costAllocation: 10,
-    });
-    assert.equal(addRes.status, 200);
-
-    const commitRes = await request("POST", "/tasks/1/decompose/commit", {
-      approach: "Split implementation and keep repo bindings",
-    });
-    assert.equal(commitRes.status, 200);
-
-    const childRes = await request("GET", "/tasks/2");
-    assert.equal(childRes.status, 200);
-    const child = (childRes.body as { task: { metadata: Record<string, unknown> } }).task;
-    assert.equal(child.metadata["repo"], parentRepoPath);
-    assert.equal(child.metadata["base_branch"], "release/1.0");
-  });
-
-  test("POST /tasks/:id/decompose/commit rejects repo-less legacy parents", async () => {
-    const parentRepoPath = path.join(tmpDir, "legacy-commit-repo");
-    initRepo(parentRepoPath);
-
-    const createRes = await request("POST", "/tasks", {
-      title: "Legacy commit parent",
-      description: "Commit should fail if repo metadata disappears before finalize",
-      repo: parentRepoPath,
-      baseBranch: "release/1.0",
-      assignee: "coder",
-    });
-    assert.equal(createRes.status, 201);
-
-    const claimRes = await request("POST", "/tasks/1/claim", {
-      agentId: "coder",
-      source: "test",
-    });
-    assert.equal(claimRes.status, 200);
-
-    const startRes = await request("POST", "/tasks/1/decompose/start");
-    assert.equal(startRes.status, 200);
-
-    const addRes = await request("POST", "/tasks/1/decompose/add-child", {
-      title: "Child task",
-      description: "Will be stranded if commit silently falls back to default repo",
-      costAllocation: 10,
-    });
-    assert.equal(addRes.status, 200);
-
-    await clearTaskRepoMetadata("1");
-
-    const commitRes = await request("POST", "/tasks/1/decompose/commit", {
-      approach: "Should fail closed once parent repo metadata is gone",
-    });
-    assert.equal(commitRes.status, 422);
-    const body = commitRes.body as { error: string; message: string };
-    assert.equal(body.error, "repo_required");
-    assert.match(body.message, /missing explicit repo metadata/i);
-
-    const childRes = await request("GET", "/tasks/2");
-    assert.equal(childRes.status, 404);
+    assert.equal(doneRes.status, 200);
+    assert.equal(fs.existsSync(codeWorktree!), false);
+    assert.equal(fs.existsSync(path.join(config.worktreeBaseDir, "journal-T1")), false);
   });
 
   test("status done completes execution task directly when no reviewer is configured", async () => {
-    createTaskBranchCommit(defaultRepoPath, "task/T1");
-
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Direct completion",
       description: "No reviewer task can complete from execution",
       assignee: "coder",
       skipAnalysis: true,
-    }));
+    });
 
     await request("POST", "/tasks/1/events", {
       type: "LeaseGranted",
@@ -796,11 +681,11 @@ describe("HTTP API", () => {
   });
 
   test("decompose cancel clears pending incremental session", async () => {
-    await request("POST", "/tasks", withDefaultRepo({
+    await request("POST", "/tasks", {
       title: "Cancel decompose",
       description: "Check decompose cancel endpoint",
       assignee: "coder",
-    }));
+    });
 
     await request("POST", "/tasks/1/claim", {
       agentId: "coder",

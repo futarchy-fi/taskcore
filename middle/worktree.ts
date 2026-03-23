@@ -2,6 +2,28 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+export interface TaskContextFile {
+  taskId: string;
+  phase: string | null;
+  fenceToken: number;
+  sessionId: string;
+  journalPath: string;
+  codeWorktree: string | null;
+  claimedAt: number;
+  reviewNotes: string[];
+}
+
+export const TASK_CONTEXT_DIR = ".task";
+export const TASK_CONTEXT_FILE = "context.json";
+
+export function taskContextPath(root: string): string {
+  return path.join(root, TASK_CONTEXT_DIR, TASK_CONTEXT_FILE);
+}
+
+function legacyTaskContextPath(root: string): string {
+  return path.join(root, TASK_CONTEXT_DIR);
+}
+
 // ---------------------------------------------------------------------------
 // Git worktree lifecycle
 // ---------------------------------------------------------------------------
@@ -82,6 +104,37 @@ export function createWorktree(
 }
 
 /**
+ * Ensure the expected worktree exists and points at the expected branch.
+ * If the path exists but is not the requested worktree and has no local edits,
+ * recreate it so agents do not inherit stale task state.
+ */
+export function ensureWorktree(
+  repoPath: string,
+  worktreePath: string,
+  branch: string,
+  startPoint?: string,
+): string {
+  if (!fs.existsSync(worktreePath)) {
+    return createWorktree(repoPath, worktreePath, branch, startPoint);
+  }
+
+  const currentBranch = getCurrentBranch(worktreePath);
+  if (currentBranch === branch) {
+    applyGitCryptSymlink(repoPath, worktreePath);
+    return worktreePath;
+  }
+
+  if (isWorktreeReusable(worktreePath)) {
+    removeWorktree(repoPath, worktreePath);
+    return createWorktree(repoPath, worktreePath, branch, startPoint);
+  }
+
+  throw new Error(
+    `existing worktree ${worktreePath} is on ${currentBranch ?? "unknown"} with local changes; expected ${branch}`,
+  );
+}
+
+/**
  * Remove a worktree. Idempotent — no-op if already removed.
  */
 export function removeWorktree(
@@ -127,6 +180,23 @@ export function getWorktreePath(
   type: "journal" | "code",
 ): string {
   return path.join(baseDir, `${type}-T${taskId}`);
+}
+
+export function writeTaskContext(
+  taskContext: TaskContextFile,
+  roots: string[],
+): void {
+  const content = JSON.stringify(taskContext, null, 2) + "\n";
+  for (const root of roots) {
+    if (!root) continue;
+    ensureDir(root);
+    const legacyPath = legacyTaskContextPath(root);
+    if (fs.existsSync(legacyPath) && fs.statSync(legacyPath).isFile()) {
+      fs.unlinkSync(legacyPath);
+    }
+    ensureDir(path.join(root, TASK_CONTEXT_DIR));
+    fs.writeFileSync(taskContextPath(root), content, "utf-8");
+  }
 }
 
 /**
@@ -231,6 +301,23 @@ function refExists(repoPath: string, ref: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function getCurrentBranch(worktreePath: string): string | null {
+  try {
+    const branch = git(worktreePath, ["branch", "--show-current"]).trim();
+    return branch || null;
+  } catch {
+    return null;
+  }
+}
+
+function isWorktreeReusable(worktreePath: string): boolean {
+  try {
+    return git(worktreePath, ["status", "--porcelain"]).trim().length === 0;
+  } catch {
+    return true;
   }
 }
 

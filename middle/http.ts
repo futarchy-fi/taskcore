@@ -2,6 +2,7 @@ import * as http from "node:http";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { execSync } from "node:child_process";
 import type { Core } from "../core/index.js";
 import type {
   AgentContext,
@@ -34,9 +35,9 @@ import type {
 import { DEFAULT_ATTEMPT_BUDGETS } from "../core/types.js";
 import type { Config } from "./config.js";
 import { buildPrompt } from "./prompt.js";
-import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch, taskBranch } from "./journal.js";
+import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch, taskArtifactDir, taskBranch } from "./journal.js";
 import { agentRole, loadRegistry, validateMetadataRoles, type Registry } from "./registry.js";
-import { createWorktree, getWorktreePath } from "./worktree.js";
+import { ensureWorktree, getWorktreePath, removeWorktree, writeTaskContext } from "./worktree.js";
 import { verifyArtifacts } from "./finalize.js";
 import { createOrFindPr } from "./github.js";
 
@@ -221,30 +222,6 @@ function parseBody(req: http.IncomingMessage): Promise<unknown> {
     });
     req.on("error", reject);
   });
-}
-
-function nonEmptyString(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
-}
-
-function taskMetadataRepo(task: Task | null | undefined): string | null {
-  return nonEmptyString(task?.metadata["repo"]);
-}
-
-function resolvedTaskBaseBranch(task: Task | null | undefined): string | null {
-  return nonEmptyString(task?.metadata["base_branch"]);
-}
-
-function repoRequiredResult(message: string): RouteResult {
-  return {
-    status: 422,
-    body: {
-      error: "repo_required",
-      message,
-    },
-  };
 }
 
 function nextTaskId(core: Core): string {
@@ -460,6 +437,70 @@ function loadWorkspaceConventions(config: Config): string | null {
   }
 }
 
+function resolvedTaskRepo(config: Config, task: Task | null | undefined): string | null {
+  const explicitRepo = task?.metadata["repo"];
+  if (typeof explicitRepo === "string" && explicitRepo.trim()) {
+    return explicitRepo.trim();
+  }
+  const defaultRepo = (config.defaultCodeRepo ?? "").trim();
+  return defaultRepo ? defaultRepo : null;
+}
+
+function journalRepoCandidates(config: Config, task: Task | null | undefined): string[] {
+  const candidates: string[] = [];
+  const repoPath = resolvedTaskRepo(config, task);
+  if (repoPath) candidates.push(repoPath);
+  if (!candidates.includes(config.journalRepoPath)) {
+    candidates.push(config.journalRepoPath);
+  }
+  return candidates;
+}
+
+function readTaskJournalContent(
+  config: Config,
+  task: Task | null | undefined,
+  taskId: string,
+): string | null {
+  const liveCandidates = [
+    path.join(getWorktreePath(config.worktreeBaseDir, taskId, "code"), taskArtifactDir(taskId), "journal.md"),
+    path.join(getWorktreePath(config.worktreeBaseDir, taskId, "journal"), "tasks", `T${taskId}`, "journal.md"),
+  ];
+
+  for (const journalFile of liveCandidates) {
+    if (fs.existsSync(journalFile)) {
+      return fs.readFileSync(journalFile, "utf-8");
+    }
+  }
+
+  for (const repoPath of journalRepoCandidates(config, task)) {
+    const content = getJournalContent(repoPath, taskId);
+    if (content !== null) {
+      return content;
+    }
+  }
+
+  return null;
+}
+
+function readTaskFailureSummaries(
+  config: Config,
+  task: Task | null | undefined,
+  taskId: string,
+): Array<{ taskId: string; content: string }> {
+  const seen = new Set<string>();
+  const results: Array<{ taskId: string; content: string }> = [];
+
+  for (const repoPath of journalRepoCandidates(config, task)) {
+    for (const entry of getFailureSummaries(repoPath, taskId)) {
+      if (seen.has(entry.taskId)) continue;
+      seen.add(entry.taskId);
+      results.push(entry);
+    }
+  }
+
+  return results;
+}
+
 function ensureTaskWorkspaces(config: Config, task: Task): {
   journalWorktree: string | null;
   journalPath: string | null;
@@ -471,39 +512,72 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
   let journalPath: string | null = null;
   let codeWorktree: string | null = null;
 
-  try {
-    const jBranch = taskBranch(task.id);
-    const jPath = getWorktreePath(config.worktreeBaseDir, task.id, "journal");
-    createTaskBranch(config.journalRepoPath, task.id, task.parentId);
-    if (!fs.existsSync(jPath)) {
-      createWorktree(config.journalRepoPath, jPath, jBranch);
-    }
-    journalWorktree = jPath;
-    journalPath = `${path.join(jPath, "tasks", `T${task.id}`)}${path.sep}`;
-  } catch (err) {
-    warnings.push(`journal worktree setup failed: ${String(err)}`);
-  }
-
-  const targetRepo = (task.metadata["repo"] as string | undefined) || config.defaultCodeRepo || undefined;
+  const targetRepo = resolvedTaskRepo(config, task);
   if (targetRepo) {
     try {
       const cPath = getWorktreePath(config.worktreeBaseDir, task.id, "code");
       const codeBranch = `task/T${task.id}`;
-      // Child tasks inherit parent's code branch; root tasks fork from base_branch/main
       const parentCodeBranch = task.parentId ? `task/T${task.parentId}` : null;
       const baseBranch = parentCodeBranch
         ?? (task.metadata["base_branch"] as string | undefined)
         ?? "main";
-      if (!fs.existsSync(cPath)) {
-        createWorktree(targetRepo, cPath, codeBranch, baseBranch);
-      }
+      ensureWorktree(targetRepo, cPath, codeBranch, baseBranch);
       codeWorktree = cPath;
+      journalPath = `${path.join(cPath, taskArtifactDir(task.id))}${path.sep}`;
     } catch (err) {
       warnings.push(`code worktree setup failed: ${String(err)}`);
     }
   }
 
+  if (!codeWorktree) {
+    try {
+      const jBranch = taskBranch(task.id);
+      const jPath = getWorktreePath(config.worktreeBaseDir, task.id, "journal");
+      createTaskBranch(config.journalRepoPath, task.id, task.parentId);
+      ensureWorktree(config.journalRepoPath, jPath, jBranch);
+      journalWorktree = jPath;
+      journalPath = `${path.join(jPath, "tasks", `T${task.id}`)}${path.sep}`;
+    } catch (err) {
+      warnings.push(`journal worktree setup failed: ${String(err)}`);
+    }
+  }
+
   return { journalWorktree, journalPath, codeWorktree, warnings };
+}
+
+function writeWorkspaceTaskContext(
+  task: Task,
+  workspaces: {
+    journalWorktree: string | null;
+    journalPath: string | null;
+    codeWorktree: string | null;
+  },
+  sessionId: string,
+  fenceToken: number,
+  claimedAt: number,
+): void {
+  const roots = [workspaces.journalWorktree, workspaces.codeWorktree].filter((root): root is string => !!root);
+  if (roots.length === 0 || !workspaces.journalPath) return;
+
+  writeTaskContext({
+    taskId: task.id,
+    phase: task.phase,
+    fenceToken,
+    sessionId,
+    journalPath: workspaces.journalPath,
+    codeWorktree: workspaces.codeWorktree,
+    claimedAt,
+    reviewNotes: [],
+  }, roots);
+}
+
+function cleanupTaskWorkspaces(config: Config, task: Task): void {
+  removeWorktree(config.journalRepoPath, getWorktreePath(config.worktreeBaseDir, task.id, "journal"));
+
+  const targetRepo = resolvedTaskRepo(config, task) ?? undefined;
+  if (!targetRepo) return;
+
+  removeWorktree(targetRepo, getWorktreePath(config.worktreeBaseDir, task.id, "code"));
 }
 
 function ensureJournalWorktreeForTask(config: Config, task: Task): {
@@ -511,6 +585,11 @@ function ensureJournalWorktreeForTask(config: Config, task: Task): {
   taskDir: string;
 } {
   const workspaces = ensureTaskWorkspaces(config, task);
+  if (workspaces.codeWorktree) {
+    const taskDir = path.join(workspaces.codeWorktree, taskArtifactDir(task.id));
+    fs.mkdirSync(taskDir, { recursive: true });
+    return { journalWorktree: workspaces.codeWorktree, taskDir };
+  }
   if (!workspaces.journalWorktree) {
     throw new Error(`No journal worktree available for T${task.id}`);
   }
@@ -769,12 +848,12 @@ function handleClaimTask(
       if (task.phase === "review") {
         const reviewer = task.metadata["reviewer"] as string | undefined;
         if (reviewer && agentRole(reviewer) !== claimRole) {
-          return { status: 403, body: { error: "role_mismatch", message: `Task ${taskId} reviewer is "${reviewer}", not "${agentId}". Use --force to override.` } };
+          return { status: 403, body: { error: "role_mismatch", message: `Task ${taskId} is assigned to a different agent for review. Use --force to override.` } };
         }
       } else {
         const assignee = task.metadata["assignee"] as string | undefined;
         if (assignee && agentRole(assignee) !== claimRole) {
-          return { status: 403, body: { error: "role_mismatch", message: `Task ${taskId} assignee is "${assignee}", not "${agentId}". Use --force to override.` } };
+          return { status: 403, body: { error: "role_mismatch", message: `Task ${taskId} is assigned to a different agent. Use --force to override.` } };
         }
       }
     }
@@ -833,10 +912,12 @@ function handleClaimTask(
 
     // The daemon owns worktree creation so the CLI can stay a pure HTTP client.
     const workspace = ensureTaskWorkspaces(config, updated);
+    writeWorkspaceTaskContext(updated, workspace, sessionId, fenceToken, now);
+    const parentTask = updated.parentId ? core.getTask(updated.parentId) : null;
     const parentJournal = updated.parentId
-      ? getJournalContent(config.journalRepoPath, updated.parentId)
+      ? readTaskJournalContent(config, parentTask, updated.parentId)
       : null;
-    const siblingFailures = getFailureSummaries(config.journalRepoPath, updated.id).map((entry) => ({
+    const siblingFailures = readTaskFailureSummaries(config, updated, updated.id).map((entry) => ({
       taskId: entry.taskId,
       content: truncateText(entry.content, 500),
     }));
@@ -1047,18 +1128,12 @@ function handleGetTaskJournal(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
-    const fromBranch = getJournalContent(config.journalRepoPath, taskId);
-    if (fromBranch !== null) {
-      return { status: 200, body: { taskId, content: fromBranch } };
+    const content = readTaskJournalContent(config, task, taskId);
+    if (content !== null) {
+      return { status: 200, body: { taskId, content, hasJournal: true } };
     }
 
-    const journalWorktree = getWorktreePath(config.worktreeBaseDir, taskId, "journal");
-    const journalFile = path.join(journalWorktree, "tasks", `T${taskId}`, "journal.md");
-    if (fs.existsSync(journalFile)) {
-      return { status: 200, body: { taskId, content: fs.readFileSync(journalFile, "utf-8") } };
-    }
-
-    return { status: 200, body: { taskId, content: "" } };
+    return { status: 200, body: { taskId, content: "", hasJournal: false } };
   };
 }
 
@@ -1147,17 +1222,67 @@ function handleReviewContext(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
-    const notes = Array.isArray(task.metadata["review_notes"])
-      ? task.metadata["review_notes"]
-      : [];
+    // Assignee evidence from PhaseTransition to review
+    const events = core.getEvents(taskId);
+    let assigneeEvidence: string | null = null;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i] as unknown as Record<string, unknown>;
+      if (ev["type"] === "PhaseTransition") {
+        const to = ev["to"] as { phase: string } | undefined;
+        if (to?.phase === "review" && typeof ev["reason"] === "string") {
+          assigneeEvidence = ev["reason"] as string;
+          break;
+        }
+      }
+    }
+    if (!assigneeEvidence) {
+      assigneeEvidence = (task.metadata["evidence"] as string | undefined) ?? null;
+    }
+
+    // Journal content
+    const journalContent = readTaskJournalContent(config, task, taskId);
+
+    // Code diff
+    const targetRepo = resolvedTaskRepo(config, task);
+    let codeDiff: string | null = null;
+    const repoDir = targetRepo || config.workspaceDir;
+    try {
+      const branch = `task/T${taskId}`;
+      const diff = execSync(
+        `git diff main...${branch} -- . 2>/dev/null || git log --oneline --all --grep="^T${taskId}" --format="%H" 2>/dev/null | head -1`,
+        { cwd: repoDir, encoding: "utf-8", timeout: 10_000 },
+      ).trim();
+      if (diff) codeDiff = diff;
+    } catch { /* no diff available */ }
+
+    // Previous review rounds
+    const reviewState = task.reviewState ?? null;
+    const previousVerdicts = reviewState?.verdicts ?? [];
+
+    // Failure summaries from siblings
+    const failureSummaries = readTaskFailureSummaries(config, task, taskId);
 
     return {
       status: 200,
       body: {
         taskId,
+        title: task.title,
+        description: task.description,
+        priority: task.metadata["priority"],
+        assignee: task.metadata["assignee"],
+        reviewer: task.metadata["reviewer"],
         phase: task.phase,
-        text: buildPrompt(core, taskId, "review", config),
-        notes,
+        condition: task.condition,
+        assigneeEvidence,
+        journalContent,
+        codeDiff: codeDiff ? (codeDiff.length > 10000 ? codeDiff.slice(0, 10000) + "\n... (truncated)" : codeDiff) : null,
+        reviewState: {
+          round: reviewState?.round ?? 0,
+          status: reviewState?.status ?? "none",
+          verdicts: previousVerdicts,
+        },
+        reviewConfig: task.reviewConfig,
+        siblingFailures: failureSummaries.slice(0, 20),
       },
     };
   };
@@ -1245,22 +1370,13 @@ function handleCreateTask(
     const taskId = nextTaskId(core);
     let parentId: TaskId | null = b.parentId ?? null;
     let rootId = taskId;
-    let parentTask: Task | null = null;
 
     if (parentId) {
-      parentTask = core.getTask(parentId);
-      if (parentTask) {
-        rootId = parentTask.rootId;
+      const parent = core.getTask(parentId);
+      if (parent) {
+        rootId = parent.rootId;
       }
     }
-
-    const repo = nonEmptyString(b.repo) ?? taskMetadataRepo(parentTask);
-    if (!repo) {
-      return repoRequiredResult(
-        "Task creation requires explicit repo metadata. Provide repo or create under a repo-bound parent task.",
-      );
-    }
-    const baseBranch = nonEmptyString(b.baseBranch ?? b.base_branch) ?? resolvedTaskBaseBranch(parentTask);
 
     // Apply routing overrides
     let assignee = b.assignee ?? null;
@@ -1318,8 +1434,8 @@ function handleCreateTask(
         consulted: b.consulted ?? null,
         priority: b.priority ?? "medium",
         informed: b.informed ?? null,
-        repo,
-        base_branch: baseBranch,
+        repo: b.repo ?? null,
+        base_branch: b.baseBranch ?? b.base_branch ?? null,
         createdBy: "http-api",
         createdAt: new Date().toISOString(),
         // Phase 3 guardrail: auto-set planRequired for high/critical tasks
@@ -1400,10 +1516,10 @@ function handleStatusUpdate(
         return applyDoneTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef);
 
       case "reject":
-        return applyRejectTransition(core, task, fenceToken, ctx, now, b.evidence);
+        return applyRejectTransition(core, config, task, fenceToken, ctx, now, b.evidence);
 
       case "blocked":
-        return applyBlockedTransition(core, task, now, b.blocker ?? b.evidence ?? "No reason provided", ctx);
+        return applyBlockedTransition(core, config, task, now, b.blocker ?? b.evidence ?? "No reason provided", ctx);
 
       case "pending":
         return applyChangesRequestedTransition(core, task, fenceToken, ctx, now, b.evidence);
@@ -1415,7 +1531,7 @@ function handleStatusUpdate(
         return applyDecomposeTransition(core, task, fenceToken, ctx, now);
 
       case "cancel":
-        return applyCancelTransition(core, task, now, b.evidence, ctx);
+        return applyCancelTransition(core, config, task, now, b.evidence, ctx);
 
       default:
         return { status: 400, body: { error: "unknown_status", message: `Unknown status: ${b.status}` } };
@@ -1793,7 +1909,6 @@ function applyDoneTransition(
       taskId: task.id,
       ts: ts + 1,
       stateRef: stateRef ?? defaultStateRef(),
-      source: { type: "agent", id: ctx.agentId },
     };
     const err = submitOrError(core, completed);
     if (err) return err;
@@ -1801,6 +1916,7 @@ function applyDoneTransition(
     notifyInformed(task, "✅ Done");
     mergeCodeBranch(config, task);
     maybeCreatePr(config, task, core);
+    cleanupTaskWorkspaces(config, task);
 
     return {
       status: 200,
@@ -1875,7 +1991,6 @@ function applyDoneTransition(
     taskId: task.id,
     ts: ts + 2,
     stateRef: stateRef ?? defaultStateRef(),
-    source: { type: "agent", id: ctx.agentId },
   };
   err = submitOrError(core, completed);
   if (err) return err;
@@ -1883,6 +1998,7 @@ function applyDoneTransition(
   notifyInformed(task, "✅ Done");
   mergeCodeBranch(config, task);
   maybeCreatePr(config, task, core);
+  cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
@@ -1893,6 +2009,7 @@ function applyDoneTransition(
 /** reject: review.active → failed */
 function applyRejectTransition(
   core: Core,
+  config: Config,
   task: Task,
   fenceToken: number,
   ctx: AgentContext,
@@ -1989,12 +2106,12 @@ function applyRejectTransition(
       whatWasLearned: "Reviewer rejected the submission. All review attempts exhausted.",
       artifactRef: null,
     },
-    source: { type: "agent", id: ctx.agentId },
   };
   err = submitOrError(core, failed);
   if (err) return err;
 
   notifyInformed(task, "❌ Rejected (final)", evidence ?? "Rejected by reviewer — all attempts exhausted");
+  cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
@@ -2005,6 +2122,7 @@ function applyRejectTransition(
 /** blocked: any active state → TaskBlocked */
 function applyBlockedTransition(
   core: Core,
+  config: Config,
   task: Task,
   ts: number,
   blocker: string,
@@ -2033,6 +2151,7 @@ function applyBlockedTransition(
   if (err) return err;
 
   notifyInformed(task, "🚫 Blocked", blocker);
+  cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
@@ -2045,6 +2164,7 @@ function applyBlockedTransition(
 /** cancel: any non-terminal state -> TaskCanceled */
 function applyCancelTransition(
   core: Core,
+  config: Config,
   task: Task,
   ts: number,
   evidence?: string,
@@ -2061,6 +2181,7 @@ function applyCancelTransition(
 
   const err = submitOrError(core, canceled);
   if (err) return err;
+  cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
@@ -2316,13 +2437,6 @@ function handleDecomposeAddChild(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
-    const parentRepo = taskMetadataRepo(task);
-    if (!parentRepo) {
-      return repoRequiredResult(
-        `Task ${taskId} is missing explicit repo metadata. Add metadata.repo before creating child tasks.`,
-      );
-    }
-
     const b = body as {
       title?: string;
       description?: string;
@@ -2462,24 +2576,6 @@ function handleDecomposeCommit(
       };
     }
 
-    let task = core.getTask(taskId);
-    if (!task) {
-      pendingDecompositions.delete(taskId);
-      return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
-    }
-    if (task.terminal) {
-      pendingDecompositions.delete(taskId);
-      return { status: 409, body: { error: "terminal", message: `Task ${taskId} is already ${task.terminal}` } };
-    }
-
-    const parentRepo = taskMetadataRepo(task);
-    if (!parentRepo) {
-      pendingDecompositions.delete(taskId);
-      return repoRequiredResult(
-        `Task ${taskId} is missing explicit repo metadata. Add metadata.repo before creating child tasks.`,
-      );
-    }
-
     if (pending.children.length === 0) {
       return {
         status: 400,
@@ -2493,6 +2589,16 @@ function handleDecomposeCommit(
     // Delegate to the one-shot handler logic by constructing a DecomposeBody
     // and reusing handleDecompose's internals. Instead, we directly inline the
     // same logic to avoid coupling, since we already have the pending state.
+
+    let task = core.getTask(taskId);
+    if (!task) {
+      pendingDecompositions.delete(taskId);
+      return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
+    }
+    if (task.terminal) {
+      pendingDecompositions.delete(taskId);
+      return { status: 409, body: { error: "terminal", message: `Task ${taskId} is already ${task.terminal}` } };
+    }
 
     const now = Date.now();
 
@@ -2584,14 +2690,11 @@ function handleDecomposeCommit(
       }
 
       const parentPriority = (task.metadata["priority"] as string | undefined) ?? "medium";
-      const parentBaseBranch = resolvedTaskBaseBranch(task);
       const metadata: Record<string, unknown> = {};
       if (child.assignee) metadata["assignee"] = child.assignee;
       if (child.reviewer) metadata["reviewer"] = child.reviewer;
       const childPriority = ("priority" in child ? (child as { priority?: string }).priority : undefined) ?? "medium";
       metadata["priority"] = maxPriority(parentPriority, childPriority);
-      if (parentRepo) metadata["repo"] = parentRepo;
-      if (parentBaseBranch) metadata["base_branch"] = parentBaseBranch;
 
       childSpecs.push({
         taskId: childId,
@@ -2736,13 +2839,6 @@ function handleDecompose(
       return { status: 409, body: { error: "terminal", message: `Task ${taskId} is already ${task.terminal}` } };
     }
 
-    const parentRepo = taskMetadataRepo(task);
-    if (!parentRepo) {
-      return repoRequiredResult(
-        `Task ${taskId} is missing explicit repo metadata. Add metadata.repo before creating child tasks.`,
-      );
-    }
-
     const now = Date.now();
 
     // Accept from analysis.active or decomposition.active
@@ -2838,14 +2934,11 @@ function handleDecompose(
       }
 
       const parentPriority = (task.metadata["priority"] as string | undefined) ?? "medium";
-      const parentBaseBranch = resolvedTaskBaseBranch(task);
       const metadata: Record<string, unknown> = {};
       if (child.assignee) metadata["assignee"] = child.assignee;
       if (child.reviewer) metadata["reviewer"] = child.reviewer;
       const childPriority = ("priority" in child ? (child as { priority?: string }).priority : undefined) ?? "medium";
       metadata["priority"] = maxPriority(parentPriority, childPriority);
-      if (parentRepo) metadata["repo"] = parentRepo;
-      if (parentBaseBranch) metadata["base_branch"] = parentBaseBranch;
 
       childSpecs.push({
         taskId: childId,

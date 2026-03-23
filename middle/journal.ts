@@ -3,12 +3,65 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { StateRef } from "../core/types.js";
 
+const TASK_ARTIFACTS_DIR = ".task";
+
+export function taskArtifactDir(taskId: string): string {
+  return path.join(TASK_ARTIFACTS_DIR, `T${taskId}`);
+}
+
+function taskArtifactGitDir(taskId: string): string {
+  return path.posix.join(TASK_ARTIFACTS_DIR, `T${taskId}`);
+}
+
+function legacyTaskDir(taskId: string): string {
+  return path.join("tasks", `T${taskId}`);
+}
+
+function legacyTaskGitDir(taskId: string): string {
+  return path.posix.join("tasks", `T${taskId}`);
+}
+
+function journalCandidates(taskId: string): string[] {
+  return [
+    path.posix.join(taskArtifactGitDir(taskId), "journal.md"),
+    path.posix.join(legacyTaskGitDir(taskId), "journal.md"),
+  ];
+}
+
+function failureSummaryCandidates(taskId: string): string[] {
+  return [
+    path.posix.join(taskArtifactGitDir(taskId), "failure-summary.md"),
+    path.posix.join(legacyTaskGitDir(taskId), "failure-summary.md"),
+  ];
+}
+
+function existingTaskDir(worktreePath: string, taskId: string): string | null {
+  const candidates = [taskArtifactDir(taskId), legacyTaskDir(taskId)];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(worktreePath, candidate))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function gitShowFirst(repoPath: string, branch: string, candidates: string[]): string | null {
+  for (const candidate of candidates) {
+    try {
+      return git(repoPath, ["show", `${branch}:${candidate}`]);
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
-// Journal repo — one branch per task, failure summaries as files
+// Legacy journal repo bootstrap (kept for backward compatibility)
 // ---------------------------------------------------------------------------
 
 /**
- * Initialize the journal git repo. Idempotent — no-op if already initialized.
+ * Initialize the legacy journal git repo. Idempotent.
  */
 export function initJournalRepo(repoPath: string): void {
   ensureDir(repoPath);
@@ -21,15 +74,14 @@ export function initJournalRepo(repoPath: string): void {
   git(repoPath, ["config", "user.name", "taskcore"]);
 
   const readme = path.join(repoPath, "README.md");
-  writeFile(readme, "# Taskcore Journal\n\nOne branch per task.\n");
+  writeFile(readme, "# Taskcore Journal\n\nLegacy fallback repo for repo-less tasks.\n");
   git(repoPath, ["add", "README.md"]);
   git(repoPath, ["commit", "-m", "init journal repo"]);
 }
 
 /**
- * Create a branch `task/T{id}` with an initial journal directory.
- * If parentTaskId is given, branches from `task/T{parentId}` tip;
- * otherwise branches from main.
+ * Create a legacy branch `task/T{id}` with `tasks/T{id}/journal.md`.
+ * This is only used for repo-less backward-compatibility flows.
  */
 export function createTaskBranch(
   repoPath: string,
@@ -37,42 +89,34 @@ export function createTaskBranch(
   parentTaskId?: string | null,
 ): void {
   const branch = taskBranch(taskId);
-
-  // Already exists — idempotent
   if (branchExists(repoPath, branch)) return;
 
-  const startPoint = parentTaskId
-    ? taskBranch(parentTaskId)
-    : "main";
-
-  // Verify start point exists, fall back to main
+  const startPoint = parentTaskId ? taskBranch(parentTaskId) : "main";
   const base = branchExists(repoPath, startPoint) ? startPoint : "main";
 
   git(repoPath, ["checkout", "-b", branch, base]);
 
-  const taskDir = path.join(repoPath, "tasks", `T${taskId}`);
+  const taskDir = path.join(repoPath, legacyTaskDir(taskId));
   ensureDir(taskDir);
   writeFile(path.join(taskDir, "journal.md"), `# T${taskId} Journal\n`);
   git(repoPath, ["add", "."]);
   git(repoPath, ["commit", "-m", `T${taskId}: init journal`]);
-
-  // Return to main to keep the repo in a clean state
   git(repoPath, ["checkout", "main"]);
 }
 
 /**
- * Stage and commit all changes in the task's journal directory.
+ * Stage and commit only the task's artifact directory.
  */
 export function commitJournal(
   worktreePath: string,
   taskId: string,
   message: string,
 ): void {
-  // Only commit if there are changes
-  const status = git(worktreePath, ["status", "--porcelain"]);
+  const relativeDir = existingTaskDir(worktreePath, taskId) ?? taskArtifactDir(taskId);
+  const status = git(worktreePath, ["status", "--porcelain", "--", relativeDir]);
   if (!status.trim()) return;
 
-  git(worktreePath, ["add", "."]);
+  git(worktreePath, ["add", "--", relativeDir]);
   git(worktreePath, ["commit", "-m", `T${taskId}: ${message}`]);
 }
 
@@ -84,16 +128,17 @@ export function writeFailureSummary(
   taskId: string,
   summary: { whatFailed: string; whatWasLearned: string },
 ): void {
-  const taskDir = path.join(worktreePath, "tasks", `T${taskId}`);
+  const taskDirRelative = existingTaskDir(worktreePath, taskId) ?? taskArtifactDir(taskId);
+  const taskDir = path.join(worktreePath, taskDirRelative);
   ensureDir(taskDir);
 
   const content = [
-    `# Failure Summary — T${taskId}`,
+    `# Failure Summary - T${taskId}`,
     "",
-    `## What Failed`,
+    "## What Failed",
     summary.whatFailed,
     "",
-    `## What Was Learned`,
+    "## What Was Learned",
     summary.whatWasLearned,
     "",
     `_Recorded: ${new Date().toISOString()}_`,
@@ -101,8 +146,7 @@ export function writeFailureSummary(
   ].join("\n");
 
   writeFile(path.join(taskDir, "failure-summary.md"), content);
-  git(worktreePath, ["add", "."]);
-  git(worktreePath, ["commit", "-m", `T${taskId}: failure summary`]);
+  commitJournal(worktreePath, taskId, "failure summary");
 }
 
 /**
@@ -126,24 +170,30 @@ export function mergeTaskBranch(
   try {
     git(repoPath, ["merge", "--ff", branch, "-m", `Merge T${taskId}`]);
   } catch {
-    // If ff fails, allow non-ff merge
     try {
       git(repoPath, ["merge", "--no-ff", branch, "-m", `Merge T${taskId}`]);
     } catch {
-      // Conflict — abort and leave branch unmerged
-      try { git(repoPath, ["merge", "--abort"]); } catch { /* already clean */ }
+      try {
+        git(repoPath, ["merge", "--abort"]);
+      } catch {
+        // Already clean.
+      }
       console.warn(`[journal] Could not merge ${branch} into ${target}`);
     }
   }
 
-  // Restore original branch
   if (current !== target) {
-    try { git(repoPath, ["checkout", current]); } catch { /* best effort */ }
+    try {
+      git(repoPath, ["checkout", current]);
+    } catch {
+      // Best effort.
+    }
   }
 }
 
 /**
- * Read journal.md content from a task's branch via git show (no checkout needed).
+ * Read journal.md from a task's branch, preferring `.task/T{id}` but falling
+ * back to the legacy `tasks/T{id}` layout for older branches.
  */
 export function getJournalContent(
   repoPath: string,
@@ -151,18 +201,11 @@ export function getJournalContent(
 ): string | null {
   const branch = taskBranch(taskId);
   if (!branchExists(repoPath, branch)) return null;
-
-  try {
-    return git(repoPath, ["show", `${branch}:tasks/T${taskId}/journal.md`]);
-  } catch {
-    return null;
-  }
+  return gitShowFirst(repoPath, branch, journalCandidates(taskId));
 }
 
 /**
  * Collect failure summaries from unmerged sibling task branches.
- * "Siblings" = branches matching task/T{id}* that haven't been merged into
- * the parent or main.
  */
 export function getFailureSummaries(
   repoPath: string,
@@ -171,46 +214,36 @@ export function getFailureSummaries(
   const results: Array<{ taskId: string; content: string }> = [];
 
   try {
-    // List all task branches
     const branchOutput = git(repoPath, ["branch", "--list", "task/T*", "--format=%(refname:short)"]);
     const branches = branchOutput.trim().split("\n").filter(Boolean);
 
     for (const branch of branches) {
-      // Extract task ID from branch name
       const match = branch.match(/^task\/T(\d+)$/);
       if (!match) continue;
       const branchTaskId = match[1]!;
-      if (branchTaskId === taskId) continue; // skip self
+      if (branchTaskId === taskId) continue;
 
-      // Check if branch is unmerged (not reachable from main)
       try {
         git(repoPath, ["merge-base", "--is-ancestor", branch, "main"]);
-        continue; // Already merged, skip
+        continue;
       } catch {
-        // Not merged — read failure summary
+        // Not merged.
       }
 
-      try {
-        const content = git(repoPath, [
-          "show",
-          `${branch}:tasks/T${branchTaskId}/failure-summary.md`,
-        ]);
-        if (content.trim()) {
-          results.push({ taskId: branchTaskId, content });
-        }
-      } catch {
-        // No failure summary on this branch
+      const content = gitShowFirst(repoPath, branch, failureSummaryCandidates(branchTaskId));
+      if (content && content.trim()) {
+        results.push({ taskId: branchTaskId, content });
       }
     }
   } catch {
-    // No branches or other git error
+    // Ignore missing branches / git errors.
   }
 
   return results;
 }
 
 /**
- * Get the current commit hash and parent for a branch → StateRef.
+ * Get the current commit hash and parent for a branch -> StateRef.
  */
 export function getBranchRef(
   repoPath: string,
@@ -224,7 +257,7 @@ export function getBranchRef(
     try {
       parentCommit = git(repoPath, ["rev-parse", `${branch}^`]).trim();
     } catch {
-      parentCommit = commit; // Root commit has no parent
+      parentCommit = commit;
     }
     return { branch, commit, parentCommit };
   } catch {
@@ -249,7 +282,6 @@ function branchExists(repoPath: string, branch: string): boolean {
   }
 }
 
-/** Run a git command. */
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -263,12 +295,11 @@ function git(cwd: string, args: string[]): string {
   });
 }
 
-/** mkdir -p */
 function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-/** Write a file. */
-function writeFile(filePath: string, content: string): void {
-  fs.writeFileSync(filePath, content);
+function writeFile(target: string, content: string): void {
+  ensureDir(path.dirname(target));
+  fs.writeFileSync(target, content, "utf-8");
 }
