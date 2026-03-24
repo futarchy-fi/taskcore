@@ -12,6 +12,7 @@ import {
   includeReviewQueueTask,
 } from "./claimability.js";
 import { allocateCosts, parsePlan } from "./plan-parse.js";
+import { TASK_CONTEXT_DIR, legacyTaskContextPath, taskContextPath } from "../../middle/worktree.js";
 
 // Handle EPIPE errors gracefully (e.g., when piping to head)
 process.stdout.on("error", (err: NodeJS.ErrnoException) => {
@@ -35,7 +36,7 @@ interface TaskContext {
   phase: string | null;
   fenceToken: number;
   sessionId: string;
-  journalPath: string;
+  evidencePath: string;
   codeWorktree: string | null;
   claimedAt: number;
   reviewNotes?: string[];
@@ -217,14 +218,15 @@ function parseDurationMs(raw: string | undefined, fallbackMs: number): number {
   return amount * multiplier;
 }
 
-function findTaskFile(startDir: string): string | null {
+function findTaskContextFile(startDir: string): string | null {
   let current = path.resolve(startDir);
 
   while (true) {
-    const candidate = path.join(current, ".task");
+    const candidate = taskContextPath(current);
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
       return candidate;
     }
+
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
@@ -234,41 +236,41 @@ function findTaskFile(startDir: string): string | null {
 }
 
 function readTaskContext(): { filePath: string | null; context: TaskContext | null } {
-  const taskFile = findTaskFile(process.cwd());
-  if (!taskFile) return { filePath: null, context: null };
+  const contextFile = findTaskContextFile(process.cwd());
+  if (!contextFile) return { filePath: null, context: null };
 
   try {
-    const parsed = JSON.parse(fs.readFileSync(taskFile, "utf-8")) as unknown;
+    const parsed = JSON.parse(fs.readFileSync(contextFile, "utf-8")) as unknown;
     const obj = asRecord(parsed);
-    if (!obj) return { filePath: taskFile, context: null };
+    if (!obj) return { filePath: contextFile, context: null };
 
     const taskId = asString(obj["taskId"]);
     const phase = asString(obj["phase"]);
     const fenceToken = asNumber(obj["fenceToken"]);
     const sessionId = asString(obj["sessionId"]);
-    const journalPath = asString(obj["journalPath"]);
+    const evidencePath = asString(obj["evidencePath"]);
     const codeWorktree = asString(obj["codeWorktree"]);
     const claimedAt = asNumber(obj["claimedAt"]);
 
-    if (!taskId || fenceToken === null || !sessionId || !journalPath || claimedAt === null) {
-      return { filePath: taskFile, context: null };
+    if (!taskId || fenceToken === null || !sessionId || !evidencePath || claimedAt === null) {
+      return { filePath: contextFile, context: null };
     }
 
     return {
-      filePath: taskFile,
+      filePath: contextFile,
       context: {
         taskId,
         phase,
         fenceToken,
         sessionId,
-        journalPath,
+        evidencePath,
         codeWorktree,
         claimedAt,
         reviewNotes: asArray<string>(obj["reviewNotes"]),
       },
     };
   } catch {
-    return { filePath: taskFile, context: null };
+    return { filePath: contextFile, context: null };
   }
 }
 
@@ -277,7 +279,12 @@ function writeTaskContext(taskContext: TaskContext, roots: string[]): void {
   for (const root of roots) {
     if (!root) continue;
     fs.mkdirSync(root, { recursive: true });
-    fs.writeFileSync(path.join(root, ".task"), content, "utf-8");
+    const legacyPath = legacyTaskContextPath(root);
+    if (fs.existsSync(legacyPath) && fs.statSync(legacyPath).isFile()) {
+      fs.unlinkSync(legacyPath);
+    }
+    fs.mkdirSync(path.join(root, TASK_CONTEXT_DIR), { recursive: true });
+    fs.writeFileSync(taskContextPath(root), content, "utf-8");
   }
 }
 
@@ -311,7 +318,7 @@ function readActiveTask(agentId: string): TaskContext | null {
     const phase = asString(obj["phase"]);
     const fenceToken = asNumber(obj["fenceToken"]);
     const sessionId = asString(obj["sessionId"]);
-    const journalPath = asString(obj["journalPath"]);
+    const evidencePath = asString(obj["evidencePath"]);
     const codeWorktree = asString(obj["codeWorktree"]);
     const claimedAt = asNumber(obj["claimedAt"]);
 
@@ -324,7 +331,7 @@ function readActiveTask(agentId: string): TaskContext | null {
       phase,
       fenceToken,
       sessionId,
-      journalPath: journalPath ?? "",
+      evidencePath: evidencePath ?? "",
       codeWorktree,
       claimedAt,
       reviewNotes: asArray<string>(obj["reviewNotes"]),
@@ -362,7 +369,7 @@ function requireAgentId(): string {
 function currentTaskId(explicit?: string): string {
   if (explicit) return normalizeTaskId(explicit);
 
-  // 1. .task file in cwd tree (worktree-native)
+  // 1. .task/context.json in cwd tree (worktree-native)
   const { context } = readTaskContext();
   if (context?.taskId) return normalizeTaskId(context.taskId);
 
@@ -391,6 +398,7 @@ async function httpRequest(method: "GET" | "POST" | "PATCH", urlPath: string, bo
         port: url.port,
         path: url.pathname + url.search,
         method,
+        agent: false,
         headers: payload
           ? {
             "Content-Type": "application/json",
@@ -554,7 +562,7 @@ async function cmdHome(jsonMode: boolean): Promise<void> {
   // --- Try to find active task ---
   let activeContext: TaskContext | null = null;
 
-  // 1. .task file in cwd
+  // 1. .task/context.json in cwd
   const { context: cwdContext } = readTaskContext();
   if (cwdContext) activeContext = cwdContext;
 
@@ -590,7 +598,7 @@ async function cmdHome(jsonMode: boolean): Promise<void> {
         fenceToken: activeContext.fenceToken,
         sessionId: activeContext.sessionId,
         elapsed,
-        journalPath: activeContext.journalPath,
+        evidencePath: activeContext.evidencePath,
         codeWorktree: activeContext.codeWorktree,
       };
       if (task) result["task"] = task;
@@ -621,8 +629,8 @@ async function cmdHome(jsonMode: boolean): Promise<void> {
     if (activeContext.codeWorktree) {
       process.stdout.write(`  Worktree:    ${activeContext.codeWorktree}\n`);
     }
-    if (activeContext.journalPath) {
-      process.stdout.write(`  Journal:     ${activeContext.journalPath}\n`);
+    if (activeContext.evidencePath) {
+      process.stdout.write(`  Evidence:    ${activeContext.evidencePath}\n`);
     }
     if (agentId) {
       process.stdout.write(`  Agent:       ${agentId}\n`);
@@ -1231,8 +1239,8 @@ async function cmdDo(argv: string[], jsonMode: boolean): Promise<void> {
   if (!task) throw new CliError("Failed to claim task after creation.", 2);
 
   const workspace = asRecord(claimResponse["workspace"]);
-  const journalWorktree = asString(workspace?.["journalWorktree"]);
-  const journalPath = asString(workspace?.["journalPath"]);
+  const evidenceWorktree = asString(workspace?.["evidenceWorktree"]);
+  const evidencePath = asString(workspace?.["evidencePath"]);
   const codeWorktree = asString(workspace?.["codeWorktree"]);
 
   const sessionId = asString(claimResponse["sessionId"]) ?? "";
@@ -1243,16 +1251,16 @@ async function cmdDo(argv: string[], jsonMode: boolean): Promise<void> {
     phase: "execution",
     fenceToken,
     sessionId,
-    journalPath: journalPath ?? "",
+    evidencePath: evidencePath ?? "",
     codeWorktree: codeWorktree ?? null,
     claimedAt: Date.now(),
     reviewNotes: [],
   };
 
   const roots: string[] = [];
-  if (journalWorktree) roots.push(journalWorktree);
+  if (evidenceWorktree) roots.push(evidenceWorktree);
   if (codeWorktree) roots.push(codeWorktree);
-  if (roots.length > 0 && journalPath) {
+  if (roots.length > 0 && evidencePath) {
     writeTaskContext(context, roots);
   }
   writeActiveTask(agentId, context);
@@ -1272,7 +1280,7 @@ async function cmdDo(argv: string[], jsonMode: boolean): Promise<void> {
       }
     }
   }
-  if (journalPath) process.stdout.write(`Journal: ${journalPath}\n`);
+  if (evidencePath) process.stdout.write(`Evidence: ${evidencePath}\n`);
   if (codeWorktree) process.stdout.write(`Code:    ${codeWorktree}\n`);
   process.stdout.write(`\nWhen done:\n`);
   if (reviewer) {
@@ -1391,8 +1399,8 @@ async function cmdClaim(argv: string[], jsonMode: boolean): Promise<void> {
   if (!task) throw new CliError("Malformed claim response: missing task payload.", 2);
 
   const workspace = asRecord(response["workspace"]);
-  const journalWorktree = asString(workspace?.["journalWorktree"]);
-  const journalPath = asString(workspace?.["journalPath"]);
+  const evidenceWorktree = asString(workspace?.["evidenceWorktree"]);
+  const evidencePath = asString(workspace?.["evidencePath"]);
   const codeWorktree = asString(workspace?.["codeWorktree"]);
 
   const sessionId = ensureText(asString(response["sessionId"]) ?? "", "sessionId");
@@ -1404,16 +1412,16 @@ async function cmdClaim(argv: string[], jsonMode: boolean): Promise<void> {
     phase: asString(task["phase"]),
     fenceToken,
     sessionId,
-    journalPath: journalPath ?? "",
+    evidencePath: evidencePath ?? "",
     codeWorktree: codeWorktree ?? null,
     claimedAt: Date.now(),
     reviewNotes: [],
   };
 
   const roots: string[] = [];
-  if (journalWorktree) roots.push(journalWorktree);
+  if (evidenceWorktree) roots.push(evidenceWorktree);
   if (codeWorktree) roots.push(codeWorktree);
-  if (roots.length > 0 && journalPath) {
+  if (roots.length > 0 && evidencePath) {
     writeTaskContext(context, roots);
   }
 
@@ -1443,18 +1451,18 @@ async function cmdClaim(argv: string[], jsonMode: boolean): Promise<void> {
   }
 
   process.stdout.write("\n## Your Workspace\n");
-  if (journalPath) process.stdout.write(`  Journal: ${journalPath}\n`);
+  if (evidencePath) process.stdout.write(`  Evidence: ${evidencePath}\n`);
   if (codeWorktree) {
     const taskMeta = asRecord(task["metadata"]);
     const explicitRepo = taskMeta ? asString(taskMeta["repo"]) : null;
     process.stdout.write(`  Code:    ${codeWorktree}\n`);
     if (!explicitRepo) {
       process.stdout.write(`  (default repo — wrong repo? Run: task metadata ${taskId} repo=<local-path>)\n`);
-      process.stdout.write(`  Known repos: colony=/home/ubuntu/.openclaw/workspace  core=/home/ubuntu/.openclaw/workspace/core\n`);
+      process.stdout.write(`  Known repos: colony=/home/kelvin/.openclaw/workspace  core=/home/kelvin/.openclaw/workspace/core\n`);
     }
     process.stdout.write(`\n  cd ${codeWorktree}\n`);
-  } else if (journalWorktree) {
-    process.stdout.write(`\n  cd ${journalWorktree}\n`);
+  } else if (evidenceWorktree) {
+    process.stdout.write(`\n  cd ${evidenceWorktree}\n`);
   }
 
   const failures = asArray<unknown>(task["failureSummaries"])
@@ -2236,7 +2244,7 @@ function ensureContextWithTaskId(taskId: string): TaskContext {
       phase: null,
       fenceToken: 0,
       sessionId: "",
-      journalPath: "",
+      evidencePath: "",
       codeWorktree: null,
       claimedAt: Date.now(),
       reviewNotes: [],
@@ -2458,13 +2466,13 @@ async function cmdJournal(argv: string[], jsonMode: boolean): Promise<void> {
 
 function taskFromContextOrFail(): TaskContext {
   const { context } = readTaskContext();
-  if (!context) throw new CliError("No .task context found in current directory tree.", 1);
+  if (!context) throw new CliError("No .task/context.json found in current directory tree.", 1);
   return context;
 }
 
 function cmdWorktree(): void {
   const context = taskFromContextOrFail();
-  process.stdout.write(`Journal: ${context.journalPath}\n`);
+  process.stdout.write(`Evidence: ${context.evidencePath}\n`);
   process.stdout.write(`Code:    ${context.codeWorktree ?? "(none)"}\n`);
 }
 
@@ -2752,7 +2760,7 @@ const subcommandHelp: Record<string, string> = {
     "task claim <id>",
     "",
     "Claim a task and receive workspace info. Requires TASKCORE_AGENT_ID.",
-    "Writes a .task context file to the worktree root.",
+    "Writes a .task/context.json file to the worktree root.",
   ].join("\n"),
 
   release: [
@@ -2901,7 +2909,7 @@ const subcommandHelp: Record<string, string> = {
   worktree: [
     "task worktree",
     "",
-    "Show journal and code worktree paths from the .task context file.",
+    "Show evidence and code worktree paths from the .task/context.json file.",
   ].join("\n"),
 
   revive: [

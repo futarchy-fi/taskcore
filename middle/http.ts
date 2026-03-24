@@ -452,14 +452,14 @@ function loadWorkspaceConventions(config: Config): string | null {
 }
 
 function ensureTaskWorkspaces(config: Config, task: Task): {
-  journalWorktree: string | null;
-  journalPath: string | null;
+  evidenceWorktree: string | null;
+  evidencePath: string | null;
   codeWorktree: string | null;
   warnings: string[];
 } {
   const warnings: string[] = [];
-  let journalWorktree: string | null = null;
-  let journalPath: string | null = null;
+  let evidenceWorktree: string | null = null;
+  let evidencePath: string | null = null;
   let codeWorktree: string | null = null;
 
   const taskSpace = resolveTaskSpace(task.metadata, config);
@@ -483,8 +483,8 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
         createWorktree(targetRepo, cPath, codeBranch);
       }
       codeWorktree = cPath;
-      journalWorktree = cPath;
-      journalPath = `${path.join(cPath, taskEvidenceDir(task.id, taskSpace.fleetSlug, evidenceStore.evidenceMode))}${path.sep}`;
+      evidenceWorktree = cPath;
+      evidencePath = `${path.join(cPath, taskEvidenceDir(task.id, taskSpace.fleetSlug, evidenceStore.evidenceMode))}${path.sep}`;
     } catch (err) {
       warnings.push(`inline evidence workspace setup failed: ${String(err)}`);
     }
@@ -499,10 +499,10 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
       if (!fs.existsSync(jPath)) {
         createWorktree(config.journalRepoPath, jPath, jBranch);
       }
-      journalWorktree = jPath;
-      journalPath = `${path.join(jPath, taskEvidenceDir(task.id, taskSpace.fleetSlug, evidenceStore.evidenceMode))}${path.sep}`;
+      evidenceWorktree = jPath;
+      evidencePath = `${path.join(jPath, taskEvidenceDir(task.id, taskSpace.fleetSlug, evidenceStore.evidenceMode))}${path.sep}`;
     } catch (err) {
-      warnings.push(`journal worktree setup failed: ${String(err)}`);
+      warnings.push(`evidence worktree setup failed: ${String(err)}`);
     }
   }
 
@@ -518,28 +518,28 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
     }
   }
 
-  return { journalWorktree, journalPath, codeWorktree, warnings };
+  return { evidenceWorktree, evidencePath, codeWorktree, warnings };
 }
 
 function ensureJournalWorktreeForTask(config: Config, task: Task): {
-  journalWorktree: string;
+  evidenceWorktree: string;
   taskDir: string;
 } {
   const workspaces = ensureTaskWorkspaces(config, task);
-  if (!workspaces.journalWorktree) {
-    throw new Error(`No journal worktree available for T${task.id}`);
+  if (!workspaces.evidenceWorktree) {
+    throw new Error(`No evidence worktree available for T${task.id}`);
   }
   const evidenceStore = resolvePrimaryTaskEvidenceStore(task.metadata, config);
-  const taskDir = path.join(workspaces.journalWorktree, taskEvidenceDir(task.id, evidenceStore.fleetSlug, evidenceStore.evidenceMode));
+  const taskDir = path.join(workspaces.evidenceWorktree, taskEvidenceDir(task.id, evidenceStore.fleetSlug, evidenceStore.evidenceMode));
   fs.mkdirSync(taskDir, { recursive: true });
-  return { journalWorktree: workspaces.journalWorktree, taskDir };
+  return { evidenceWorktree: workspaces.evidenceWorktree, taskDir };
 }
 
 function appendJournalEntry(config: Config, task: Task, entry: string): {
-  journalPath: string;
+  evidencePath: string;
   committed: boolean;
 } {
-  const { journalWorktree, taskDir } = ensureJournalWorktreeForTask(config, task);
+  const { evidenceWorktree, taskDir } = ensureJournalWorktreeForTask(config, task);
   const journalFile = path.join(taskDir, "journal.md");
 
   if (!fs.existsSync(journalFile)) {
@@ -550,24 +550,24 @@ function appendJournalEntry(config: Config, task: Task, entry: string): {
   const stamp = new Date().toISOString();
   const block = `\n\n## ${stamp}\n${trimmed}\n`;
   fs.appendFileSync(journalFile, block, "utf-8");
-  commitJournal(journalWorktree, task.id, "journal update", [taskDir]);
+  commitJournal(evidenceWorktree, task.id, "journal update", [taskDir]);
 
-  return { journalPath: `${taskDir}${path.sep}`, committed: true };
+  return { evidencePath: `${taskDir}${path.sep}`, committed: true };
 }
 
 function writeJournalArtifact(config: Config, task: Task, name: string, content: string): {
-  journalPath: string;
+  evidencePath: string;
   filePath: string;
 } {
-  const { journalWorktree, taskDir } = ensureJournalWorktreeForTask(config, task);
+  const { evidenceWorktree, taskDir } = ensureJournalWorktreeForTask(config, task);
   const safeName = path.basename(name);
   if (!safeName || safeName === "." || safeName === "..") {
     throw new Error("Invalid file name");
   }
   const filePath = path.join(taskDir, safeName);
   fs.writeFileSync(filePath, content, "utf-8");
-  commitJournal(journalWorktree, task.id, `journal artifact ${safeName}`, [taskDir]);
-  return { journalPath: `${taskDir}${path.sep}`, filePath };
+  commitJournal(evidenceWorktree, task.id, `journal artifact ${safeName}`, [taskDir]);
+  return { evidencePath: `${taskDir}${path.sep}`, filePath };
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,10 +1072,10 @@ function handleGetTaskJournal(
       return { status: 200, body: { taskId, content: fromBranch } };
     }
 
-    const journalWorktree = primaryEvidenceStore.evidenceMode === "inline"
+    const evidenceWorktree = primaryEvidenceStore.evidenceMode === "inline"
       ? getWorktreePath(config.worktreeBaseDir, taskId, "code")
       : getWorktreePath(config.worktreeBaseDir, taskId, "journal");
-    const journalFile = path.join(journalWorktree, taskEvidenceDir(taskId, primaryEvidenceStore.fleetSlug, primaryEvidenceStore.evidenceMode), "journal.md");
+    const journalFile = path.join(evidenceWorktree, taskEvidenceDir(taskId, primaryEvidenceStore.fleetSlug, primaryEvidenceStore.evidenceMode), "journal.md");
     if (fs.existsSync(journalFile)) {
       return { status: 200, body: { taskId, content: fs.readFileSync(journalFile, "utf-8") } };
     }
@@ -1109,7 +1109,7 @@ function handleAppendTaskJournal(
         body: {
           ok: true,
           taskId,
-          journalPath: result.journalPath,
+          evidencePath: result.evidencePath,
           committed: result.committed,
         },
       };
@@ -1147,7 +1147,7 @@ function handleWriteTaskJournalFile(
         body: {
           ok: true,
           taskId,
-          journalPath: result.journalPath,
+          evidencePath: result.evidencePath,
           filePath: result.filePath,
         },
       };

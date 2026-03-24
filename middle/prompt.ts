@@ -16,7 +16,7 @@ import { getWorktreePath } from "./worktree.js";
 // ---------------------------------------------------------------------------
 
 export interface PromptOverrides {
-  journalWorktreePath?: string | null;
+  evidenceWorktreePath?: string | null;
   codeWorktreePath?: string | null;
 }
 
@@ -143,23 +143,23 @@ function buildWorkPrompt(core: Core, task: Task, config: Config, overrides?: Pro
     sections.push("");
   }
 
-  // Workspace paths — use actual worktree paths when available
+  // Evidence paths — use actual worktree paths when available
   const primaryEvidenceStore = resolvePrimaryTaskEvidenceStore(task.metadata, config);
   const hasRepo = !!(task.metadata["repo"] || config.defaultCodeRepo);
   const codeWorktree = overrides?.codeWorktreePath
     ?? (hasRepo
       ? getWorktreePath(config.worktreeBaseDir, task.id, "code")
       : null);
-  const journalBase = overrides?.journalWorktreePath
+  const evidenceBase = overrides?.evidenceWorktreePath
     ?? (primaryEvidenceStore.evidenceMode === "inline" && codeWorktree
       ? codeWorktree
       : getWorktreePath(config.worktreeBaseDir, task.id, "journal"));
-  const journalPath = `${path.join(journalBase, taskEvidenceDir(task.id, primaryEvidenceStore.fleetSlug, primaryEvidenceStore.evidenceMode))}${path.sep}`;
+  const evidencePath = `${path.join(evidenceBase, taskEvidenceDir(task.id, primaryEvidenceStore.fleetSlug, primaryEvidenceStore.evidenceMode))}${path.sep}`;
 
   sections.push("## Your Workspace");
   sections.push("");
-  sections.push(`- **Journal**: \`${journalPath}\` — write your work here`);
-  sections.push(`  - \`journal.md\` is special: the reviewer sees it first, before anything else. Put your main findings, reasoning, and conclusions there.`);
+  sections.push(`- **Evidence**: \`${evidencePath}\` — write durable notes and artifacts here`);
+  sections.push(`  - \`journal.md\` inside the evidence directory is special: the reviewer sees it first, before anything else. Put your main findings, reasoning, and conclusions there.`);
   sections.push(`  - You can create additional files (reports, data, analysis) in this directory. The reviewer can browse them but won't see them automatically.`);
   if (codeWorktree) {
     sections.push(`- **Code**: \`${codeWorktree}\` — make code changes here`);

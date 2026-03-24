@@ -527,14 +527,16 @@ describe("HTTP API", () => {
       source: "test",
     });
     assert.equal(claimRes.status, 200);
-    const claimBody = claimRes.body as { workspace?: { journalPath?: string | null } };
+    const claimBody = claimRes.body as { workspace?: { evidencePath?: string | null } };
     assert.ok(claimBody.workspace);
-    assert.ok(claimBody.workspace?.journalPath);
+    assert.ok(claimBody.workspace?.evidencePath);
 
     const writeRes = await request("POST", "/tasks/1/journal", {
       entry: "Starting implementation",
     });
     assert.equal(writeRes.status, 200);
+    const writeBody = writeRes.body as { evidencePath?: string };
+    assert.ok(writeBody.evidencePath);
 
     const readRes = await request("GET", "/tasks/1/journal");
     assert.equal(readRes.status, 200);
@@ -600,29 +602,29 @@ describe("HTTP API", () => {
 
     const claimBody = claimRes.body as {
       workspace?: {
-        journalWorktree?: string | null;
-        journalPath?: string | null;
+        evidenceWorktree?: string | null;
+        evidencePath?: string | null;
         codeWorktree?: string | null;
       };
       warnings?: string[];
     };
-    assert.ok(claimBody.workspace?.journalWorktree);
-    assert.ok(claimBody.workspace?.journalPath);
+    assert.ok(claimBody.workspace?.evidenceWorktree);
+    assert.ok(claimBody.workspace?.evidencePath);
     assert.ok(claimBody.workspace?.codeWorktree);
     assert.deepEqual(claimBody.warnings ?? [], []);
 
-    const journalWorktree = claimBody.workspace?.journalWorktree!;
-    const journalPath = claimBody.workspace?.journalPath!;
+    const evidenceWorktree = claimBody.workspace?.evidenceWorktree!;
+    const evidencePath = claimBody.workspace?.evidencePath!;
     const codeWorktree = claimBody.workspace?.codeWorktree!;
     const expectedEvidenceSuffix = `${path.join(".taskcore", "ff-core", "T1")}${path.sep}`;
 
-    assert.equal(journalWorktree, codeWorktree);
+    assert.equal(evidenceWorktree, codeWorktree);
     assert.equal(fs.existsSync(path.join(config.worktreeBaseDir, "journal-T1")), false);
     assert.equal(
       execFileSync("git", ["branch", "--show-current"], { cwd: codeWorktree, encoding: "utf-8" }).trim(),
       "ff-core/T1",
     );
-    assert.equal(journalPath.endsWith(expectedEvidenceSuffix), true);
+    assert.equal(evidencePath.endsWith(expectedEvidenceSuffix), true);
     assert.equal(refExists(config.journalRepoPath, "refs/heads/ff-core/T1"), false);
 
     fs.writeFileSync(path.join(codeWorktree, "WIP.txt"), "uncommitted work\n", "utf-8");
@@ -631,6 +633,8 @@ describe("HTTP API", () => {
       entry: "Fleet-aware journal entry",
     });
     assert.equal(writeRes.status, 200);
+    const writeBody = writeRes.body as { evidencePath?: string };
+    assert.equal(writeBody.evidencePath?.endsWith(expectedEvidenceSuffix), true);
 
     const status = execFileSync("git", ["status", "--short"], { cwd: codeWorktree, encoding: "utf-8" });
     assert.match(status, /\?\? WIP\.txt/);

@@ -2,6 +2,28 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+export interface TaskContextFile {
+  taskId: string;
+  phase: string | null;
+  fenceToken: number;
+  sessionId: string;
+  evidencePath: string;
+  codeWorktree: string | null;
+  claimedAt: number;
+  reviewNotes: string[];
+}
+
+export const TASK_CONTEXT_DIR = ".task";
+export const TASK_CONTEXT_FILE = "context.json";
+
+export function taskContextPath(root: string): string {
+  return path.join(root, TASK_CONTEXT_DIR, TASK_CONTEXT_FILE);
+}
+
+export function legacyTaskContextPath(root: string): string {
+  return path.join(root, TASK_CONTEXT_DIR);
+}
+
 // ---------------------------------------------------------------------------
 // Git worktree lifecycle
 // ---------------------------------------------------------------------------

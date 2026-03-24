@@ -6,3 +6,4 @@ dist/
 *.lock
 *.tmp
 .DS_Store
+.task/
