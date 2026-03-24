@@ -1042,6 +1042,97 @@ describe("HTTP API", () => {
     assert.match(body.message, /real commit hash/i);
   });
 
+  test("status done preserves managed review approval stateRef through TaskCompleted", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+    const stateRef = createCommitOnBranch(repoPath, "ff-core/T1");
+
+    await request("POST", "/tasks", {
+      title: "Managed review approval",
+      description: "Approval should keep the submitted commit evidence in TaskCompleted",
+      assignee: "coder",
+      reviewer: "overseer",
+      repo: repoPath,
+      fleetSlug: "ff-core",
+      skipAnalysis: true,
+    });
+
+    await request("POST", "/tasks/1/events", {
+      type: "LeaseGranted",
+      taskId: "1",
+      ts: Date.now(),
+      fenceToken: 1,
+      agentId: "coder",
+      phase: "execution",
+      leaseTimeout: 600000,
+      sessionId: "managed-review-approve-submit",
+      sessionType: "fresh",
+      contextBudget: 100,
+      agentContext: {
+        sessionId: "managed-review-approve-submit",
+        agentId: "coder",
+        memoryRef: null,
+        contextTokens: null,
+        modelId: "test",
+      },
+    });
+
+    const reviewRes = await request("POST", "/tasks/1/status", {
+      status: "review",
+      evidence: "ready",
+      stateRef,
+    });
+    assert.equal(reviewRes.status, 200);
+
+    await request("POST", "/tasks/1/events", {
+      type: "LeaseGranted",
+      taskId: "1",
+      ts: Date.now() + 1,
+      fenceToken: 2,
+      agentId: "overseer",
+      phase: "review",
+      leaseTimeout: 600000,
+      sessionId: "managed-review-approve-final",
+      sessionType: "fresh",
+      contextBudget: 100,
+      agentContext: {
+        sessionId: "managed-review-approve-final",
+        agentId: "overseer",
+        memoryRef: null,
+        contextTokens: null,
+        modelId: "test",
+      },
+    });
+
+    const doneRes = await request("POST", "/tasks/1/status", {
+      status: "done",
+      evidence: "looks good",
+      stateRef,
+    });
+    assert.equal(doneRes.status, 200);
+
+    const taskRes = await request("GET", "/tasks/1");
+    assert.equal(taskRes.status, 200);
+    const task = (taskRes.body as {
+      task: {
+        terminal: string | null;
+        stateRef: Record<string, unknown> | null;
+        metadata: Record<string, unknown>;
+      };
+    }).task;
+    assert.equal(task.terminal, "done");
+    assert.deepEqual(task.stateRef, stateRef);
+    assert.deepEqual(task.metadata["submittedStateRef"], stateRef);
+    assert.deepEqual(task.metadata["reviewDecisionStateRef"], stateRef);
+
+    const eventsRes = await request("GET", "/tasks/1/events");
+    assert.equal(eventsRes.status, 200);
+    const events = (eventsRes.body as { events: Array<Record<string, unknown>> }).events;
+    const completed = events.find((event) => event["type"] === "TaskCompleted");
+    assert.ok(completed);
+    assert.deepEqual(completed["stateRef"], stateRef);
+  });
+
   test("decompose commit requires commit evidence for managed-repo tasks", async () => {
     const repoPath = path.join(tmpDir, "code-repo");
     initRepo(repoPath);
