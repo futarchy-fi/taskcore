@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import * as http from "node:http";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -131,6 +132,7 @@ interface StatusUpdateBody {
   evidence?: string;
   blocker?: string;
   stateRef?: StateRef;
+  noCommitEvidence?: boolean;
   children?: Array<{
     title: string;
     description: string;
@@ -187,6 +189,8 @@ interface DecomposeBody {
   }>;
   approach?: string;
   coordinationMode?: "sequential" | "parallel";
+  stateRef?: StateRef;
+  noCommitEvidence?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -433,8 +437,170 @@ function emitAutoIncident(core: Core, event: Event): void {
   }
 }
 
-function defaultStateRef(): StateRef {
-  return { branch: "main", commit: "0000000", parentCommit: "0000000" };
+function normalizeRepo(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function hasRealStateRef(value: StateRef | null | undefined): value is StateRef {
+  return typeof value?.branch === "string" && value.branch.trim().length > 0
+    && typeof value.commit === "string" && value.commit.trim().length > 0
+    && typeof value.parentCommit === "string" && value.parentCommit.trim().length > 0
+    && value.commit !== "0000000"
+    && value.commit !== "no-commit-evidence";
+}
+
+function gitCapture(repoPath: string, args: string[]): string {
+  return execFileSync("git", args, {
+    cwd: repoPath,
+    encoding: "utf-8",
+    timeout: 10_000,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+    },
+  }).trim();
+}
+
+function getBranchRef(repoPath: string, branch: string): StateRef | null {
+  try {
+    const commit = gitCapture(repoPath, ["rev-parse", "--verify", `refs/heads/${branch}`]);
+    let parentCommit = commit;
+    try {
+      parentCommit = gitCapture(repoPath, ["rev-parse", `${commit}^`]);
+    } catch {
+      // Root commit; keep parent equal to commit.
+    }
+    return { branch, commit, parentCommit };
+  } catch {
+    return null;
+  }
+}
+
+function managedRepoPath(task: Task): string | null {
+  return normalizeRepo(task.metadata["repo"]);
+}
+
+function fallbackBypassedStateRef(task: Task, config: Config): StateRef {
+  const taskSpace = resolveTaskSpace(task.metadata, config);
+  const branch = taskBranch(task.id, taskSpace.fleetSlug);
+  return {
+    branch,
+    commit: "no-commit-evidence",
+    parentCommit: "no-commit-evidence",
+  };
+}
+
+function deriveTaskStateRef(config: Config, task: Task): StateRef | null {
+  const taskSpace = resolveTaskSpace(task.metadata, config);
+  const branch = taskBranch(task.id, taskSpace.fleetSlug);
+  const explicitRepo = managedRepoPath(task);
+  if (explicitRepo) {
+    const ref = getBranchRef(explicitRepo, branch);
+    if (ref) return ref;
+  }
+
+  const evidenceStore = resolvePrimaryTaskEvidenceStore(task.metadata, config);
+  return getBranchRef(evidenceStore.repoPath, branch);
+}
+
+function commitEvidenceRequired(config: Config, task: Task, action: string): RouteResult {
+  const taskSpace = resolveTaskSpace(task.metadata, config);
+  const branch = taskBranch(task.id, taskSpace.fleetSlug);
+  const message = `Managed-repo ${action} requires a real commit hash on ${branch}.`;
+  console.warn(`[http] T${task.id} rejected ${action}: missing commit evidence`);
+  appendIncident(
+    config,
+    "warning",
+    "commit-evidence-missing",
+    `T${task.id} missing commit evidence`,
+    `${action} rejected for T${task.id}: ${message}`,
+    ["commit-evidence", `task-${task.id}`],
+  );
+  return { status: 422, body: { error: "commit_required", message } };
+}
+
+interface CommitEvidenceResolution {
+  stateRef: StateRef | null;
+  bypassed: boolean;
+}
+
+function resolveCommitEvidence(
+  config: Config,
+  task: Task,
+  action: string,
+  stateRef?: StateRef,
+  noCommitEvidence = false,
+): CommitEvidenceResolution | RouteResult {
+  if (hasRealStateRef(stateRef)) {
+    return { stateRef, bypassed: false };
+  }
+
+  if (managedRepoPath(task)) {
+    return commitEvidenceRequired(config, task, action);
+  }
+
+  if (noCommitEvidence) {
+    console.warn(`[http] T${task.id} accepted ${action} without client commit evidence; flagging for audit`);
+    return {
+      stateRef: deriveTaskStateRef(config, task),
+      bypassed: true,
+    };
+  }
+
+  return {
+    stateRef: deriveTaskStateRef(config, task),
+    bypassed: false,
+  };
+}
+
+function validateManagedCommitEvidence(
+  task: Task,
+  config: Config,
+  stateRef: StateRef | null,
+): RouteResult | null {
+  if (!managedRepoPath(task) || !stateRef) return null;
+  const verification = verifyArtifacts(task, config, stateRef);
+  if (verification.passed) return null;
+  return {
+    status: 422,
+    body: {
+      error: "verification_failed",
+      message: verification.reason,
+      verification,
+    },
+  };
+}
+
+function recordCommitEvidenceMetadata(
+  core: Core,
+  task: Task,
+  ts: number,
+  metadataKey: string | null,
+  stateRef: StateRef | null,
+  bypassed: boolean,
+  reason: string,
+): RouteResult | null {
+  const patch: Record<string, unknown> = {};
+  if (metadataKey && stateRef) {
+    patch[metadataKey] = stateRef;
+  }
+  if (bypassed) {
+    patch["noCommitEvidence"] = true;
+  }
+  if (Object.keys(patch).length === 0) return null;
+
+  const event: MetadataUpdated = {
+    type: "MetadataUpdated",
+    taskId: task.id,
+    ts,
+    patch,
+    reason,
+    source: { type: "middle", id: "daemon" },
+  };
+  return submitOrError(core, event);
 }
 
 function truncateText(input: string, maxChars: number): string {
@@ -1423,19 +1589,19 @@ function handleStatusUpdate(
 
     switch (b.status) {
       case "review":
-        return applyReviewTransition(core, task, fenceToken, ctx, now, b.evidence);
+        return applyReviewTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef, b.noCommitEvidence === true);
 
       case "done":
-        return applyDoneTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef);
+        return applyDoneTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef, b.noCommitEvidence === true);
 
       case "reject":
-        return applyRejectTransition(core, task, fenceToken, ctx, now, b.evidence);
+        return applyRejectTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef, b.noCommitEvidence === true);
 
       case "blocked":
         return applyBlockedTransition(core, task, now, b.blocker ?? b.evidence ?? "No reason provided", ctx);
 
       case "pending":
-        return applyChangesRequestedTransition(core, task, fenceToken, ctx, now, b.evidence);
+        return applyChangesRequestedTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef, b.noCommitEvidence === true);
 
       case "execute":
         return applyExecuteTransition(core, task, fenceToken, ctx, now);
@@ -1656,11 +1822,14 @@ function handleMetadataUpdate(
 /** review: execution.active → review.ready */
 function applyReviewTransition(
   core: Core,
+  config: Config,
   task: Task,
   fenceToken: number,
   ctx: AgentContext,
   ts: number,
   evidence?: string,
+  stateRef?: StateRef,
+  noCommitEvidence = false,
 ): RouteResult {
   if (task.phase !== "execution" || task.condition !== "active") {
     return {
@@ -1672,7 +1841,23 @@ function applyReviewTransition(
     };
   }
 
-  // Update metadata with evidence
+  const commitEvidence = resolveCommitEvidence(config, task, "submit for review", stateRef, noCommitEvidence);
+  if ("status" in commitEvidence) return commitEvidence;
+
+  const evidenceErr = validateManagedCommitEvidence(task, config, commitEvidence.stateRef);
+  if (evidenceErr) return evidenceErr;
+
+  const metadataErr = recordCommitEvidenceMetadata(
+    core,
+    task,
+    ts,
+    "submittedStateRef",
+    commitEvidence.stateRef,
+    commitEvidence.bypassed,
+    "recorded submit commit evidence",
+  );
+  if (metadataErr) return metadataErr;
+
   if (evidence) {
     const metaEvent: Event = {
       type: "AgentExited",
@@ -1795,10 +1980,34 @@ function applyDoneTransition(
   ts: number,
   evidence?: string,
   stateRef?: StateRef,
+  noCommitEvidence = false,
 ): RouteResult {
+  const action = task.phase === "review" ? "approve review" : "complete task";
+  const commitEvidence = resolveCommitEvidence(config, task, action, stateRef, noCommitEvidence);
+  if ("status" in commitEvidence) return commitEvidence;
+
+  const evidenceErr = validateManagedCommitEvidence(task, config, commitEvidence.stateRef);
+  if (evidenceErr) return evidenceErr;
+
+  const effectiveStateRef =
+    commitEvidence.stateRef ??
+    deriveTaskStateRef(config, task) ??
+    fallbackBypassedStateRef(task, config);
+
+  const metadataErr = recordCommitEvidenceMetadata(
+    core,
+    task,
+    ts,
+    task.phase === "review" ? "reviewDecisionStateRef" : null,
+    commitEvidence.stateRef,
+    commitEvidence.bypassed,
+    "recorded completion commit evidence",
+  );
+  if (metadataErr) return metadataErr;
+
   if (task.phase === "execution" && task.condition === "active" && task.reviewConfig === null) {
     // Verify artifacts before allowing completion
-    const verification = verifyArtifacts(task, config);
+    const verification = verifyArtifacts(task, config, effectiveStateRef);
     const verificationEvent: CompletionVerificationRecorded = {
       type: "CompletionVerificationRecorded",
       taskId: task.id,
@@ -1823,7 +2032,7 @@ function applyDoneTransition(
       type: "TaskCompleted",
       taskId: task.id,
       ts: ts + 1,
-      stateRef: stateRef ?? defaultStateRef(),
+      stateRef: effectiveStateRef,
     };
     const err = submitOrError(core, completed);
     if (err) return err;
@@ -1849,7 +2058,7 @@ function applyDoneTransition(
   }
 
   // Verify artifacts before allowing completion (review path)
-  const verification = verifyArtifacts(task, config);
+  const verification = verifyArtifacts(task, config, effectiveStateRef);
   const verificationEvent: CompletionVerificationRecorded = {
     type: "CompletionVerificationRecorded",
     taskId: task.id,
@@ -1904,7 +2113,7 @@ function applyDoneTransition(
     type: "TaskCompleted",
     taskId: task.id,
     ts: ts + 2,
-    stateRef: stateRef ?? defaultStateRef(),
+    stateRef: effectiveStateRef,
   };
   err = submitOrError(core, completed);
   if (err) return err;
@@ -1922,11 +2131,14 @@ function applyDoneTransition(
 /** reject: review.active → failed */
 function applyRejectTransition(
   core: Core,
+  config: Config,
   task: Task,
   fenceToken: number,
   ctx: AgentContext,
   ts: number,
   evidence?: string,
+  stateRef?: StateRef,
+  noCommitEvidence = false,
 ): RouteResult {
   if (task.phase !== "review" || task.condition !== "active") {
     return {
@@ -1937,6 +2149,23 @@ function applyRejectTransition(
       },
     };
   }
+
+  const commitEvidence = resolveCommitEvidence(config, task, "reject review", stateRef, noCommitEvidence);
+  if ("status" in commitEvidence) return commitEvidence;
+
+  const evidenceErr = validateManagedCommitEvidence(task, config, commitEvidence.stateRef);
+  if (evidenceErr) return evidenceErr;
+
+  const metadataErr = recordCommitEvidenceMetadata(
+    core,
+    task,
+    ts,
+    "reviewDecisionStateRef",
+    commitEvidence.stateRef,
+    commitEvidence.bypassed,
+    "recorded reject commit evidence",
+  );
+  if (metadataErr) return metadataErr;
 
   const round = task.reviewState?.round ?? 1;
 
@@ -2010,15 +2239,15 @@ function applyRejectTransition(
     taskId: task.id,
     ts: ts + 2,
     reason: "review_rejected",
-    phase: "review",
-    summary: {
-      childId: null,
-      approach: "review phase",
-      whatFailed: evidence ?? "Rejected by reviewer",
-      whatWasLearned: "Reviewer rejected the submission. All review attempts exhausted.",
-      artifactRef: null,
-    },
-  };
+      phase: "review",
+      summary: {
+        childId: null,
+        approach: "review phase",
+        whatFailed: evidence ?? "Rejected by reviewer",
+        whatWasLearned: "Reviewer rejected the submission. All review attempts exhausted.",
+        artifactRef: commitEvidence.stateRef,
+      },
+    };
   err = submitOrError(core, failed);
   if (err) return err;
 
@@ -2103,11 +2332,14 @@ function applyCancelTransition(
 /** pending (changes_requested): review.active → execution.ready */
 function applyChangesRequestedTransition(
   core: Core,
+  config: Config,
   task: Task,
   fenceToken: number,
   ctx: AgentContext,
   ts: number,
   evidence?: string,
+  stateRef?: StateRef,
+  noCommitEvidence = false,
 ): RouteResult {
   if (task.phase !== "review" || task.condition !== "active") {
     return {
@@ -2118,6 +2350,23 @@ function applyChangesRequestedTransition(
       },
     };
   }
+
+  const commitEvidence = resolveCommitEvidence(config, task, "request changes", stateRef, noCommitEvidence);
+  if ("status" in commitEvidence) return commitEvidence;
+
+  const evidenceErr = validateManagedCommitEvidence(task, config, commitEvidence.stateRef);
+  if (evidenceErr) return evidenceErr;
+
+  const metadataErr = recordCommitEvidenceMetadata(
+    core,
+    task,
+    ts,
+    "reviewDecisionStateRef",
+    commitEvidence.stateRef,
+    commitEvidence.bypassed,
+    "recorded request-changes commit evidence",
+  );
+  if (metadataErr) return metadataErr;
 
   const round = task.reviewState?.round ?? 1;
 
@@ -2490,7 +2739,7 @@ function handleDecomposeCommit(
       };
     }
 
-    const b = body as { approach?: string; coordinationMode?: string };
+    const b = body as { approach?: string; coordinationMode?: string; stateRef?: StateRef; noCommitEvidence?: boolean };
     const approach = b.approach ?? (pending.approach || "Decomposed via incremental CLI");
 
     // Delegate to the one-shot handler logic by constructing a DecomposeBody
@@ -2508,6 +2757,32 @@ function handleDecomposeCommit(
     }
 
     const now = Date.now();
+
+    const commitEvidence = resolveCommitEvidence(config, task, "decompose commit", b.stateRef, b.noCommitEvidence === true);
+    if ("status" in commitEvidence) {
+      pendingDecompositions.delete(taskId);
+      return commitEvidence;
+    }
+
+    const evidenceErr = validateManagedCommitEvidence(task, config, commitEvidence.stateRef);
+    if (evidenceErr) {
+      pendingDecompositions.delete(taskId);
+      return evidenceErr;
+    }
+
+    const metadataErr = recordCommitEvidenceMetadata(
+      core,
+      task,
+      now,
+      "decompositionStateRef",
+      commitEvidence.stateRef,
+      commitEvidence.bypassed,
+      "recorded decomposition commit evidence",
+    );
+    if (metadataErr) {
+      pendingDecompositions.delete(taskId);
+      return metadataErr;
+    }
 
     // Transition from analysis.active if needed (same logic as handleDecompose)
     if (task.phase === "analysis" && task.condition === "active") {
@@ -2748,6 +3023,23 @@ function handleDecompose(
     }
 
     const now = Date.now();
+
+    const commitEvidence = resolveCommitEvidence(config, task, "decompose", b.stateRef, b.noCommitEvidence === true);
+    if ("status" in commitEvidence) return commitEvidence;
+
+    const evidenceErr = validateManagedCommitEvidence(task, config, commitEvidence.stateRef);
+    if (evidenceErr) return evidenceErr;
+
+    const metadataErr = recordCommitEvidenceMetadata(
+      core,
+      task,
+      now,
+      "decompositionStateRef",
+      commitEvidence.stateRef,
+      commitEvidence.bypassed,
+      "recorded decomposition commit evidence",
+    );
+    if (metadataErr) return metadataErr;
 
     // Accept from analysis.active or decomposition.active
     if (task.phase === "analysis" && task.condition === "active") {

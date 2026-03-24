@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import {
   agentRole,
@@ -12,6 +14,7 @@ import {
   includeReviewQueueTask,
 } from "./claimability.js";
 import { allocateCosts, parsePlan } from "./plan-parse.js";
+import type { StateRef } from "../types.js";
 import { TASK_CONTEXT_DIR, legacyTaskContextPath, taskContextPath } from "../../middle/worktree.js";
 
 // Handle EPIPE errors gracefully (e.g., when piping to head)
@@ -385,6 +388,219 @@ function currentTaskId(explicit?: string): string {
   if (envTaskId) return normalizeTaskId(envTaskId);
 
   throw new CliError("No active task context. Claim a task first or pass a task id.", 1);
+}
+
+function currentTaskContext(taskId: string): TaskContext | null {
+  const normalizedTaskId = normalizeTaskId(taskId);
+
+  const { context } = readTaskContext();
+  if (context && normalizeTaskId(context.taskId) === normalizedTaskId) {
+    return context;
+  }
+
+  const agentId = resolveAgentId();
+  if (agentId) {
+    const active = readActiveTask(agentId);
+    if (active && normalizeTaskId(active.taskId) === normalizedTaskId) {
+      return active;
+    }
+  }
+
+  return null;
+}
+
+function gitCapture(cwd: string, args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf-8",
+    timeout: 10_000,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+    },
+  }).trim();
+}
+
+function gitRepoRoot(startDir: string): string | null {
+  try {
+    return gitCapture(startDir, ["rev-parse", "--show-toplevel"]);
+  } catch {
+    return null;
+  }
+}
+
+function resolveCommitRepo(taskContext: TaskContext | null): string | null {
+  const candidates = [
+    taskContext?.codeWorktree,
+    taskContext?.evidencePath,
+    process.cwd(),
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const repoRoot = gitRepoRoot(candidate);
+    if (repoRoot) return repoRoot;
+  }
+
+  return null;
+}
+
+function resolveBranchForCommit(repoPath: string, commit: string): string {
+  let current: string | null = null;
+  try {
+    const value = gitCapture(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    current = value && value !== "HEAD" ? value : null;
+  } catch {
+    // Fall through to branch search.
+  }
+
+  try {
+    const branches = gitCapture(repoPath, [
+      "branch",
+      "--contains",
+      commit,
+      "--format=%(refname:short)",
+    ])
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .filter((branch) => branch !== "HEAD");
+    if (current && branches.includes(current)) return current;
+    if (branches.length > 0) return branches[0]!;
+  } catch {
+    // Fall through.
+  }
+
+  return current ?? "HEAD";
+}
+
+function resolveStateRef(repoPath: string, commitish?: string): StateRef {
+  const commit = gitCapture(repoPath, ["rev-parse", commitish ?? "HEAD"]);
+  const branch = resolveBranchForCommit(repoPath, commit);
+
+  let parentCommit = commit;
+  try {
+    parentCommit = gitCapture(repoPath, ["rev-parse", `${commit}^`]);
+  } catch {
+    // Root commit; keep parent equal to commit so StateRef stays non-empty.
+  }
+
+  return { branch, commit, parentCommit };
+}
+
+function journalHasContent(raw: string): boolean {
+  const withoutHeader = raw.replace(/^# T\d+ Journal\s*/m, "").trim();
+  return withoutHeader.length > 0;
+}
+
+function collectPreflightWarnings(taskContext: TaskContext | null, repoPath: string | null): string[] {
+  const warnings: string[] = [];
+
+  if (taskContext?.evidencePath) {
+    const journalFile = path.join(taskContext.evidencePath, "journal.md");
+    if (!fs.existsSync(journalFile)) {
+      warnings.push(`Journal file is missing at ${journalFile}.`);
+    } else if (!journalHasContent(fs.readFileSync(journalFile, "utf-8"))) {
+      warnings.push(`Journal file is empty at ${journalFile}.`);
+    }
+  }
+
+  if (!repoPath) return warnings;
+
+  try {
+    const relevantStatus = gitCapture(repoPath, ["status", "--porcelain", "--untracked-files=all"])
+      .split("\n")
+      .map((line) => line.trimEnd())
+      .filter(Boolean)
+      .filter((line) => {
+        const filePath = line.slice(3).trim();
+        return filePath !== ".task/context.json";
+      });
+
+    if (relevantStatus.length > 0) {
+      warnings.push("Git worktree has uncommitted or untracked changes.");
+    }
+  } catch {
+    // Best effort.
+  }
+
+  try {
+    const branch = gitCapture(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (!branch || branch === "HEAD") return warnings;
+
+    try {
+      const upstream = gitCapture(repoPath, [
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{u}",
+      ]);
+      const counts = gitCapture(repoPath, ["rev-list", "--left-right", "--count", `${upstream}...HEAD`])
+        .split(/\s+/)
+        .map((value) => Number.parseInt(value, 10));
+      const behind = counts[0] ?? 0;
+      const ahead = counts[1] ?? 0;
+      if (ahead > 0) {
+        warnings.push(`Branch ${branch} has ${ahead} unpushed commit(s) relative to ${upstream}.`);
+      } else if (behind > 0) {
+        warnings.push(`Branch ${branch} is ${behind} commit(s) behind ${upstream}.`);
+      }
+    } catch {
+      warnings.push(`Branch ${branch} has no upstream configured.`);
+    }
+  } catch {
+    // Best effort.
+  }
+
+  return warnings;
+}
+
+function printPreflightWarnings(action: string, warnings: string[]): void {
+  if (warnings.length === 0) return;
+  process.stderr.write(`Preflight warnings for ${action}:\n`);
+  for (const warning of warnings) {
+    process.stderr.write(`- ${warning}\n`);
+  }
+}
+
+interface CommitEvidencePayload {
+  stateRef?: StateRef;
+  noCommitEvidence?: boolean;
+}
+
+export function resolveCommitEvidence(
+  taskId: string,
+  flags: Record<string, FlagValue>,
+  action: string,
+): CommitEvidencePayload {
+  const taskContext = currentTaskContext(taskId);
+  const repoPath = resolveCommitRepo(taskContext);
+  const explicitCommit = getFlagString(flags, "commit")?.trim();
+
+  if (getFlagBool(flags, "no-commit")) {
+    process.stderr.write("WARNING: submitting without commit evidence. This will be flagged in audits.\n");
+    printPreflightWarnings(action, collectPreflightWarnings(taskContext, repoPath));
+    return { noCommitEvidence: true };
+  }
+
+  let stateRef: StateRef | null = null;
+  if (repoPath) {
+    try {
+      stateRef = resolveStateRef(repoPath, explicitCommit);
+    } catch {
+      if (explicitCommit) {
+        throw new CliError(`Unable to resolve commit '${explicitCommit}' in ${repoPath}.`, 1);
+      }
+    }
+  }
+
+  if (!stateRef) {
+    throw new CliError(`Cannot ${action} without commit evidence. Use --commit <hash> or work in a task worktree.`, 1);
+  }
+
+  printPreflightWarnings(action, collectPreflightWarnings(taskContext, repoPath));
+  return { stateRef };
 }
 
 async function httpRequest(method: "GET" | "POST" | "PATCH", urlPath: string, body?: unknown): Promise<ApiResponse> {
@@ -1636,14 +1852,17 @@ async function cmdExtend(argv: string[], jsonMode: boolean): Promise<void> {
 
 async function cmdSubmit(argv: string[], jsonMode: boolean): Promise<void> {
   const agentId = requireAgentId();
-  const evidence = ensureText(argv.join(" "), "evidence");
+  const { positionals, flags } = parseFlags(argv);
+  const evidence = ensureText(positionals.join(" "), "evidence");
   const taskId = currentTaskId();
+  const commitEvidence = resolveCommitEvidence(taskId, flags, "submit");
 
   let response: Record<string, unknown>;
   try {
     response = await apiRequest("POST", `/tasks/${taskId}/status`, {
       status: "review",
       evidence,
+      ...commitEvidence,
     });
   } catch (err) {
     if (handleLeaseExpiryError(err, taskId, "submit")) process.exit(1);
@@ -1664,14 +1883,17 @@ async function cmdSubmit(argv: string[], jsonMode: boolean): Promise<void> {
 
 async function cmdComplete(argv: string[], jsonMode: boolean): Promise<void> {
   const agentId = requireAgentId();
-  const evidence = ensureText(argv.join(" "), "evidence");
+  const { positionals, flags } = parseFlags(argv);
+  const evidence = ensureText(positionals.join(" "), "evidence");
   const taskId = currentTaskId();
+  const commitEvidence = resolveCommitEvidence(taskId, flags, "complete");
 
   let response: Record<string, unknown>;
   try {
     response = await apiRequest("POST", `/tasks/${taskId}/status`, {
       status: "done",
       evidence,
+      ...commitEvidence,
     });
   } catch (err) {
     if (handleLeaseExpiryError(err, taskId, "complete")) process.exit(1);
@@ -1986,8 +2208,13 @@ async function cmdDecompose(argv: string[], jsonMode: boolean): Promise<void> {
     }
 
     case "commit": {
-      const strategy = ensureText(args.join(" "), "strategy description");
-      const response = await apiRequest("POST", `/tasks/${taskId}/decompose/commit`, { approach: strategy });
+      const { positionals, flags } = parseFlags(args);
+      const strategy = ensureText(positionals.join(" "), "strategy description");
+      const commitEvidence = resolveCommitEvidence(taskId, flags, "decompose commit");
+      const response = await apiRequest("POST", `/tasks/${taskId}/decompose/commit`, {
+        approach: strategy,
+        ...commitEvidence,
+      });
 
       if (jsonMode) {
         process.stdout.write(JSON.stringify(response, null, 2) + "\n");
@@ -2213,6 +2440,7 @@ async function cmdPlan(argv: string[], jsonMode: boolean): Promise<void> {
   const response = await apiRequest("POST", `/tasks/${taskId}/decompose`, {
     children,
     coordinationMode: strategy,
+    ...resolveCommitEvidence(taskId, flags, "decompose"),
   });
 
   if (jsonMode) {
@@ -2360,10 +2588,13 @@ async function cmdReview(argv: string[], jsonMode: boolean): Promise<void> {
     }
 
     case "approve": {
-      const evidence = getReviewEvidence(taskId, args.join(" "));
+      const { positionals, flags } = parseFlags(args);
+      const evidence = getReviewEvidence(taskId, positionals.join(" "));
+      const commitEvidence = resolveCommitEvidence(taskId, flags, "approve review");
       const response = await apiRequest("POST", `/tasks/${taskId}/status`, {
         status: "done",
         evidence,
+        ...commitEvidence,
       });
       if (jsonMode) {
         process.stdout.write(JSON.stringify(response, null, 2) + "\n");
@@ -2383,9 +2614,11 @@ async function cmdReview(argv: string[], jsonMode: boolean): Promise<void> {
         throw new CliError("Use --force to confirm rejection, or request-changes to send back for revision.", 1);
       }
       const evidence = getReviewEvidence(taskId, rejectArgs.join(" "));
+      const commitEvidence = resolveCommitEvidence(taskId, rejectFlags, "reject review");
       const response = await apiRequest("POST", `/tasks/${taskId}/status`, {
         status: "reject",
         evidence,
+        ...commitEvidence,
       });
       if (jsonMode) {
         process.stdout.write(JSON.stringify(response, null, 2) + "\n");
@@ -2396,10 +2629,13 @@ async function cmdReview(argv: string[], jsonMode: boolean): Promise<void> {
     }
 
     case "request-changes": {
-      const evidence = getReviewEvidence(taskId, args.join(" "));
+      const { positionals, flags } = parseFlags(args);
+      const evidence = getReviewEvidence(taskId, positionals.join(" "));
+      const commitEvidence = resolveCommitEvidence(taskId, flags, "request changes");
       const response = await apiRequest("POST", `/tasks/${taskId}/status`, {
         status: "pending",
         evidence,
+        ...commitEvidence,
       });
       if (jsonMode) {
         process.stdout.write(JSON.stringify(response, null, 2) + "\n");
@@ -3097,11 +3333,10 @@ async function run(argv: string[]): Promise<void> {
   }
 }
 
-run(process.argv.slice(2)).catch((err: unknown) => {
+function handleFatalError(err: unknown): never {
   if (err instanceof CliError) {
     process.stderr.write(err.message + "\n");
     process.exit(err.code);
-    return;
   }
 
   if (err instanceof ApiError) {
@@ -3120,9 +3355,22 @@ run(process.argv.slice(2)).catch((err: unknown) => {
       process.stderr.write(String(err.body) + "\n");
     }
     process.exit(2);
-    return;
   }
 
   process.stderr.write(`Unexpected error: ${String(err)}\n`);
   process.exit(1);
-});
+}
+
+const invokedAsCli = (() => {
+  const argv1 = process.argv[1];
+  if (!argv1) return false;
+  try {
+    return import.meta.url === pathToFileURL(path.resolve(argv1)).href;
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedAsCli) {
+  run(process.argv.slice(2)).catch(handleFatalError);
+}

@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type {
   ArtifactEvidence,
   CompletionVerification,
+  StateRef,
   Task,
 } from "../core/types.js";
 import type { Config } from "./config.js";
@@ -23,6 +24,7 @@ import { resolveTaskSpace, taskBranch } from "./taskspace.js";
 export function verifyArtifacts(
   task: Task,
   config: Config,
+  stateRef?: StateRef | null,
 ): CompletionVerification {
   const now = new Date().toISOString();
 
@@ -71,7 +73,9 @@ export function verifyArtifacts(
     task.parentId ??
     (task.metadata["parentId"] as string | undefined) ??
     null;
-  const baseBranch = parentId ? taskBranch(parentId, taskSpace.fleetSlug) : "main";
+  const baseBranch = parentId
+    ? taskBranch(parentId, taskSpace.fleetSlug)
+    : normalizeRepo(task.metadata["base_branch"]) ?? "main";
 
   // Check if the task branch exists
   if (!branchExistsInRepo(repoPath, branch)) {
@@ -96,6 +100,68 @@ export function verifyArtifacts(
   const actualBase = branchExistsInRepo(repoPath, baseBranch)
     ? baseBranch
     : "main";
+
+  if (hasRealStateRef(stateRef)) {
+    if (stateRef.branch !== branch) {
+      return {
+        passed: false,
+        reason: `StateRef branch ${stateRef.branch} does not match expected task branch ${branch}`,
+        checkedAt: now,
+        evidence,
+      };
+    }
+
+    if (!commitExistsInRepo(repoPath, stateRef.commit)) {
+      return {
+        passed: false,
+        reason: `StateRef commit ${stateRef.commit} does not exist in ${repoPath}`,
+        checkedAt: now,
+        evidence,
+      };
+    }
+
+    if (!branchContainsCommit(repoPath, branch, stateRef.commit)) {
+      return {
+        passed: false,
+        reason: `StateRef commit ${stateRef.commit} is not contained in ${branch}`,
+        checkedAt: now,
+        evidence,
+      };
+    }
+
+    const { aheadCount, changedFiles } = getAheadInfo(
+      repoPath,
+      stateRef.commit,
+      actualBase,
+    );
+
+    const codeEvidence: ArtifactEvidence = {
+      kind: "code",
+      repo: repoPath,
+      branch,
+      baseRef: actualBase,
+      headRef: stateRef.commit,
+      aheadCount,
+      changedFiles,
+    };
+    evidence.push(codeEvidence);
+
+    if (aheadCount === 0) {
+      return {
+        passed: false,
+        reason: `StateRef commit ${stateRef.commit} is not ahead of ${actualBase}`,
+        checkedAt: now,
+        evidence,
+      };
+    }
+
+    return {
+      passed: true,
+      reason: `Commit ${stateRef.commit} on ${branch} is ${aheadCount} commit(s) ahead of ${actualBase} with ${changedFiles.length} file(s) changed`,
+      checkedAt: now,
+      evidence,
+    };
+  }
 
   // Count commits ahead of base
   const { aheadCount, changedFiles } = getAheadInfo(
@@ -154,6 +220,32 @@ function branchExistsInRepo(repoPath: string, branch: string): boolean {
   }
 }
 
+function commitExistsInRepo(repoPath: string, commit: string): boolean {
+  try {
+    gitSync(repoPath, ["cat-file", "-e", `${commit}^{commit}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function branchContainsCommit(repoPath: string, branch: string, commit: string): boolean {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", commit, branch], {
+      cwd: repoPath,
+      stdio: "ignore",
+      timeout: 10_000,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function getAheadInfo(
   repoPath: string,
   branch: string,
@@ -205,6 +297,14 @@ function normalizeRepo(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const repo = value.trim();
   return repo ? repo : null;
+}
+
+function hasRealStateRef(value: StateRef | null | undefined): value is StateRef {
+  return typeof value?.branch === "string" && value.branch.trim().length > 0
+    && typeof value.commit === "string" && value.commit.trim().length > 0
+    && typeof value.parentCommit === "string" && value.parentCommit.trim().length > 0
+    && value.commit !== "0000000"
+    && value.commit !== "no-commit-evidence";
 }
 
 function summarizeFileEvidence(evidence: ArtifactEvidence[]): string {

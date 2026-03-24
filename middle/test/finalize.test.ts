@@ -123,6 +123,41 @@ test("verifyArtifacts resolves fleet-aware task branches", () => {
   }
 });
 
+test("verifyArtifacts rejects stateRef branches that do not match the fleet task branch", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "finalize-test-"));
+  tempDirs.push(tmpDir);
+
+  const repoPath = path.join(tmpDir, "workspace");
+  fs.mkdirSync(repoPath, { recursive: true });
+  initRepo(repoPath);
+
+  execFileSync("git", ["checkout", "-b", "ff-core/T1303"], { cwd: repoPath, stdio: "ignore" });
+  fs.writeFileSync(path.join(repoPath, "feature.txt"), "inline evidence\n", "utf-8");
+  execFileSync("git", ["add", "feature.txt"], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "task work"], { cwd: repoPath, stdio: "ignore" });
+  const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoPath, encoding: "utf-8" }).trim();
+  const parentCommit = execFileSync("git", ["rev-parse", "HEAD^"], { cwd: repoPath, encoding: "utf-8" }).trim();
+  execFileSync("git", ["checkout", "main"], { cwd: repoPath, stdio: "ignore" });
+
+  const task = makeTask({
+    id: "1303",
+    metadata: {
+      repo: repoPath,
+      fleet_slug: "ff-core",
+    },
+  });
+  const config = makeConfig(tmpDir, repoPath);
+
+  const verification = verifyArtifacts(task, config, {
+    branch: "main",
+    commit,
+    parentCommit,
+  });
+
+  assert.equal(verification.passed, false);
+  assert.match(verification.reason, /does not match expected task branch/i);
+});
+
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
     id: "1",
