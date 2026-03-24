@@ -742,6 +742,32 @@ describe("HTTP API", () => {
     assert.equal(task.terminal, "done");
   });
 
+  test("status done leaves commit-evidence metadata untouched on invalid state", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+    const stateRef = createCommitOnBranch(repoPath, "ff-core/T1");
+
+    await request("POST", "/tasks", {
+      title: "Invalid done state",
+      description: "Done should not patch metadata when the task is not active",
+      assignee: "coder",
+      repo: repoPath,
+      fleetSlug: "ff-core",
+      skipAnalysis: true,
+    });
+
+    const doneRes = await request("POST", "/tasks/1/status", {
+      status: "done",
+      evidence: "not actually active",
+      stateRef,
+    });
+    assert.equal(doneRes.status, 409);
+
+    const taskRes = await request("GET", "/tasks/1");
+    const metadata = (taskRes.body as { task: { metadata: Record<string, unknown> } }).task.metadata;
+    assert.equal(Object.hasOwn(metadata, "reviewDecisionStateRef"), false);
+  });
+
   test("status review requires commit evidence for managed-repo tasks", async () => {
     const repoPath = path.join(tmpDir, "code-repo");
     initRepo(repoPath);
@@ -1002,6 +1028,82 @@ describe("HTTP API", () => {
     const body = commitRes.body as { error: string; message: string };
     assert.equal(body.error, "commit_required");
     assert.match(body.message, /real commit hash/i);
+  });
+
+  test("decompose commit leaves metadata untouched on invalid state", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+    const stateRef = createCommitOnBranch(repoPath, "ff-core/T1");
+
+    await request("POST", "/tasks", {
+      title: "Invalid incremental decompose",
+      description: "Invalid decomposition commit should not patch metadata",
+      assignee: "coder",
+      repo: repoPath,
+      fleetSlug: "ff-core",
+    });
+
+    const claimRes = await request("POST", "/tasks/1/claim", {
+      agentId: "coder",
+      source: "test",
+    });
+    assert.equal(claimRes.status, 200);
+
+    const startRes = await request("POST", "/tasks/1/decompose/start");
+    assert.equal(startRes.status, 200);
+
+    const addRes = await request("POST", "/tasks/1/decompose/add-child", {
+      title: "Child work",
+      description: "Do a bounded step",
+      costAllocation: 5,
+    });
+    assert.equal(addRes.status, 200);
+
+    const executeRes = await request("POST", "/tasks/1/status", {
+      status: "execute",
+    });
+    assert.equal(executeRes.status, 200);
+
+    const commitRes = await request("POST", "/tasks/1/decompose/commit", {
+      approach: "Too late now",
+      stateRef,
+    });
+    assert.equal(commitRes.status, 409);
+
+    const taskRes = await request("GET", "/tasks/1");
+    const metadata = (taskRes.body as { task: { metadata: Record<string, unknown> } }).task.metadata;
+    assert.equal(Object.hasOwn(metadata, "decompositionStateRef"), false);
+  });
+
+  test("one-shot decompose leaves metadata untouched on invalid state", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+    const stateRef = createCommitOnBranch(repoPath, "ff-core/T1");
+
+    await request("POST", "/tasks", {
+      title: "Invalid one-shot decompose",
+      description: "Invalid one-shot decomposition should not patch metadata",
+      assignee: "coder",
+      repo: repoPath,
+      fleetSlug: "ff-core",
+      skipAnalysis: true,
+    });
+
+    const decomposeRes = await request("POST", "/tasks/1/decompose", {
+      stateRef,
+      children: [
+        {
+          title: "Child work",
+          description: "Do a bounded step",
+          costAllocation: 5,
+        },
+      ],
+    });
+    assert.equal(decomposeRes.status, 409);
+
+    const taskRes = await request("GET", "/tasks/1");
+    const metadata = (taskRes.body as { task: { metadata: Record<string, unknown> } }).task.metadata;
+    assert.equal(Object.hasOwn(metadata, "decompositionStateRef"), false);
   });
 
   test("decompose cancel clears pending incremental session", async () => {

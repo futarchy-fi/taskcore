@@ -1982,7 +1982,20 @@ function applyDoneTransition(
   stateRef?: StateRef,
   noCommitEvidence = false,
 ): RouteResult {
-  const action = task.phase === "review" ? "approve review" : "complete task";
+  const directExecution = task.phase === "execution" && task.condition === "active" && task.reviewConfig === null;
+  const reviewApproval = task.phase === "review" && task.condition === "active";
+
+  if (!directExecution && !reviewApproval) {
+    return {
+      status: 409,
+      body: {
+        error: "invalid_state",
+        message: `Task must be in review.active for done (or execution.active without reviewer), got ${task.phase}.${task.condition}`,
+      },
+    };
+  }
+
+  const action = reviewApproval ? "approve review" : "complete task";
   const commitEvidence = resolveCommitEvidence(config, task, action, stateRef, noCommitEvidence);
   if ("status" in commitEvidence) return commitEvidence;
 
@@ -2005,7 +2018,7 @@ function applyDoneTransition(
   );
   if (metadataErr) return metadataErr;
 
-  if (task.phase === "execution" && task.condition === "active" && task.reviewConfig === null) {
+  if (directExecution) {
     // Verify artifacts before allowing completion
     const verification = verifyArtifacts(task, config, effectiveStateRef);
     const verificationEvent: CompletionVerificationRecorded = {
@@ -2044,16 +2057,6 @@ function applyDoneTransition(
     return {
       status: 200,
       body: { ok: true, taskId: task.id, transition: "execution.active → done", verification },
-    };
-  }
-
-  if (task.phase !== "review" || task.condition !== "active") {
-    return {
-      status: 409,
-      body: {
-        error: "invalid_state",
-        message: `Task must be in review.active for done (or execution.active without reviewer), got ${task.phase}.${task.condition}`,
-      },
     };
   }
 
@@ -2758,6 +2761,20 @@ function handleDecomposeCommit(
 
     const now = Date.now();
 
+    if (
+      !((task.phase === "analysis" && task.condition === "active") ||
+        (task.phase === "decomposition" && task.condition === "active"))
+    ) {
+      pendingDecompositions.delete(taskId);
+      return {
+        status: 409,
+        body: {
+          error: "invalid_state",
+          message: `Task must be in analysis.active or decomposition.active, got ${task.phase}.${task.condition}`,
+        },
+      };
+    }
+
     const commitEvidence = resolveCommitEvidence(config, task, "decompose commit", b.stateRef, b.noCommitEvidence === true);
     if ("status" in commitEvidence) {
       pendingDecompositions.delete(taskId);
@@ -2816,15 +2833,6 @@ function handleDecomposeCommit(
       if (err) { pendingDecompositions.delete(taskId); return err; }
 
       task = core.getTask(taskId)!;
-    } else if (task.phase !== "decomposition" || task.condition !== "active") {
-      pendingDecompositions.delete(taskId);
-      return {
-        status: 409,
-        body: {
-          error: "invalid_state",
-          message: `Task must be in analysis.active or decomposition.active, got ${task.phase}.${task.condition}`,
-        },
-      };
     }
 
     // Task is now in decomposition.active — create children
@@ -3024,6 +3032,19 @@ function handleDecompose(
 
     const now = Date.now();
 
+    if (
+      !((task.phase === "analysis" && task.condition === "active") ||
+        (task.phase === "decomposition" && task.condition === "active"))
+    ) {
+      return {
+        status: 409,
+        body: {
+          error: "invalid_state",
+          message: `Task must be in analysis.active or decomposition.active, got ${task.phase}.${task.condition}`,
+        },
+      };
+    }
+
     const commitEvidence = resolveCommitEvidence(config, task, "decompose", b.stateRef, b.noCommitEvidence === true);
     if ("status" in commitEvidence) return commitEvidence;
 
@@ -3077,14 +3098,6 @@ function handleDecompose(
 
       // Re-fetch task after state changes
       task = core.getTask(taskId)!;
-    } else if (task.phase !== "decomposition" || task.condition !== "active") {
-      return {
-        status: 409,
-        body: {
-          error: "invalid_state",
-          message: `Task must be in analysis.active or decomposition.active, got ${task.phase}.${task.condition}`,
-        },
-      };
     }
 
     // Task is now in decomposition.active — create children
