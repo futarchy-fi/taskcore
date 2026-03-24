@@ -11,6 +11,7 @@ import {
   taskFailureSummaryFile,
   taskJournalFile,
 } from "./taskspace.js";
+import type { TaskEvidenceStore } from "./taskspace.js";
 
 // ---------------------------------------------------------------------------
 // Journal repo — one branch per task, failure summaries as files
@@ -19,6 +20,7 @@ import {
 interface TaskSpaceOptions {
   fleetSlug?: string;
   evidenceMode?: EvidenceMode;
+  baseBranch?: string;
 }
 
 /**
@@ -58,7 +60,7 @@ export function createTaskBranch(
 
   const startPoint = parentTaskId
     ? taskBranch(parentTaskId, fleetSlug)
-    : "main";
+    : options.baseBranch ?? "main";
 
   const base = branchExists(repoPath, startPoint) ? startPoint : "main";
 
@@ -67,7 +69,7 @@ export function createTaskBranch(
   const taskDir = path.join(repoPath, taskEvidenceDir(taskId, fleetSlug, evidenceMode));
   ensureDir(taskDir);
   writeFile(path.join(taskDir, "journal.md"), `# T${taskId} Journal\n`);
-  git(repoPath, ["add", "."]);
+  git(repoPath, ["add", "--", toGitPath(repoPath, taskDir)]);
   git(repoPath, ["commit", "-m", `T${taskId}: init journal`]);
 
   git(repoPath, ["checkout", "main"]);
@@ -80,11 +82,21 @@ export function commitJournal(
   worktreePath: string,
   taskId: string,
   message: string,
+  paths?: string[],
 ): void {
-  const status = git(worktreePath, ["status", "--porcelain"]);
+  const gitPaths = toGitPaths(worktreePath, paths);
+  const statusArgs = ["status", "--porcelain"];
+  if (gitPaths.length > 0) statusArgs.push("--", ...gitPaths);
+  const status = git(worktreePath, statusArgs);
   if (!status.trim()) return;
 
-  git(worktreePath, ["add", "."]);
+  const addArgs = ["add"];
+  if (gitPaths.length > 0) {
+    addArgs.push("--", ...gitPaths);
+  } else {
+    addArgs.push(".");
+  }
+  git(worktreePath, addArgs);
   git(worktreePath, ["commit", "-m", `T${taskId}: ${message}`]);
 }
 
@@ -118,8 +130,7 @@ export function writeFailureSummary(
   ].join("\n");
 
   writeFile(path.join(taskDir, "failure-summary.md"), content);
-  git(worktreePath, ["add", "."]);
-  git(worktreePath, ["commit", "-m", `T${taskId}: failure summary`]);
+  commitJournal(worktreePath, taskId, "failure summary", [taskDir]);
 }
 
 /**
@@ -227,6 +238,35 @@ export function getFailureSummaries(
 /**
  * Get the current commit hash and parent for a branch → StateRef.
  */
+export function getJournalContentFromStores(
+  taskId: string,
+  stores: TaskEvidenceStore[],
+): string | null {
+  for (const store of stores) {
+    const content = getJournalContent(store.repoPath, taskId, store);
+    if (content !== null) return content;
+  }
+  return null;
+}
+
+export function getFailureSummariesFromStores(
+  taskId: string,
+  stores: TaskEvidenceStore[],
+): Array<{ taskId: string; content: string }> {
+  const seen = new Set<string>();
+  const results: Array<{ taskId: string; content: string }> = [];
+
+  for (const store of stores) {
+    for (const entry of getFailureSummaries(store.repoPath, taskId, store)) {
+      if (seen.has(entry.taskId)) continue;
+      seen.add(entry.taskId);
+      results.push(entry);
+    }
+  }
+
+  return results;
+}
+
 export function getBranchRef(
   repoPath: string,
   branch: string,
@@ -265,6 +305,19 @@ function inferWorktreeEvidenceMode(
   if (fs.existsSync(inlineDir) && !fs.existsSync(externalDir)) return "inline";
 
   return "external";
+}
+
+function toGitPaths(cwd: string, paths?: string[]): string[] {
+  if (!paths || paths.length === 0) return [];
+  return paths
+    .map((entry) => toGitPath(cwd, entry))
+    .filter((entry) => entry.length > 0);
+}
+
+function toGitPath(cwd: string, entry: string): string {
+  if (!path.isAbsolute(entry)) return entry;
+  const relative = path.relative(cwd, entry);
+  return relative || ".";
 }
 
 function branchExists(repoPath: string, branch: string): boolean {

@@ -34,8 +34,14 @@ import type {
 import { DEFAULT_ATTEMPT_BUDGETS } from "../core/types.js";
 import type { Config } from "./config.js";
 import { buildPrompt } from "./prompt.js";
-import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch } from "./journal.js";
-import { buildTaskSpaceMetadata, inheritTaskSpaceMetadata, resolveTaskSpace, taskBranch, taskEvidenceDir } from "./taskspace.js";
+import {
+  commitJournal,
+  createTaskBranch,
+  getFailureSummariesFromStores,
+  getJournalContentFromStores,
+  mergeTaskBranch,
+} from "./journal.js";
+import { buildTaskSpaceMetadata, inheritTaskSpaceMetadata, resolvePrimaryTaskEvidenceStore, resolveTaskEvidenceStores, resolveTaskSpace, taskBranch, taskEvidenceDir } from "./taskspace.js";
 import { agentRole, loadRegistry, validateMetadataRoles, type Registry } from "./registry.js";
 import { createWorktree, getWorktreePath } from "./worktree.js";
 import { verifyArtifacts } from "./finalize.js";
@@ -457,30 +463,52 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
   let codeWorktree: string | null = null;
 
   const taskSpace = resolveTaskSpace(task.metadata, config);
-
-  try {
-    const jBranch = taskBranch(task.id, taskSpace.fleetSlug);
-    const jPath = getWorktreePath(config.worktreeBaseDir, task.id, "journal");
-    createTaskBranch(config.journalRepoPath, task.id, task.parentId, taskSpace);
-    if (!fs.existsSync(jPath)) {
-      createWorktree(config.journalRepoPath, jPath, jBranch);
-    }
-    journalWorktree = jPath;
-    journalPath = `${path.join(jPath, taskEvidenceDir(task.id, taskSpace.fleetSlug, taskSpace.evidenceMode))}${path.sep}`;
-  } catch (err) {
-    warnings.push(`journal worktree setup failed: ${String(err)}`);
-  }
-
+  const evidenceStore = resolvePrimaryTaskEvidenceStore(task.metadata, config);
   const targetRepo = (task.metadata["repo"] as string | undefined) || config.defaultCodeRepo || undefined;
-  if (targetRepo) {
+  const codeBranch = taskBranch(task.id, taskSpace.fleetSlug);
+  const parentCodeBranch = task.parentId ? taskBranch(task.parentId, taskSpace.fleetSlug) : null;
+  const baseBranch = parentCodeBranch
+    ?? (task.metadata["base_branch"] as string | undefined)
+    ?? "main";
+
+  if (evidenceStore.evidenceMode === "inline" && targetRepo && evidenceStore.repoPath === targetRepo) {
     try {
       const cPath = getWorktreePath(config.worktreeBaseDir, task.id, "code");
-      const codeBranch = taskBranch(task.id, taskSpace.fleetSlug);
-      // Child tasks inherit parent's code branch; root tasks fork from base_branch/main
-      const parentCodeBranch = task.parentId ? taskBranch(task.parentId, taskSpace.fleetSlug) : null;
-      const baseBranch = parentCodeBranch
-        ?? (task.metadata["base_branch"] as string | undefined)
-        ?? "main";
+      createTaskBranch(targetRepo, task.id, task.parentId, {
+        fleetSlug: taskSpace.fleetSlug,
+        evidenceMode: evidenceStore.evidenceMode,
+        baseBranch,
+      });
+      if (!fs.existsSync(cPath)) {
+        createWorktree(targetRepo, cPath, codeBranch);
+      }
+      codeWorktree = cPath;
+      journalWorktree = cPath;
+      journalPath = `${path.join(cPath, taskEvidenceDir(task.id, taskSpace.fleetSlug, evidenceStore.evidenceMode))}${path.sep}`;
+    } catch (err) {
+      warnings.push(`inline evidence workspace setup failed: ${String(err)}`);
+    }
+  } else {
+    try {
+      const jBranch = taskBranch(task.id, taskSpace.fleetSlug);
+      const jPath = getWorktreePath(config.worktreeBaseDir, task.id, "journal");
+      createTaskBranch(config.journalRepoPath, task.id, task.parentId, {
+        fleetSlug: taskSpace.fleetSlug,
+        evidenceMode: evidenceStore.evidenceMode,
+      });
+      if (!fs.existsSync(jPath)) {
+        createWorktree(config.journalRepoPath, jPath, jBranch);
+      }
+      journalWorktree = jPath;
+      journalPath = `${path.join(jPath, taskEvidenceDir(task.id, taskSpace.fleetSlug, evidenceStore.evidenceMode))}${path.sep}`;
+    } catch (err) {
+      warnings.push(`journal worktree setup failed: ${String(err)}`);
+    }
+  }
+
+  if (targetRepo && !codeWorktree) {
+    try {
+      const cPath = getWorktreePath(config.worktreeBaseDir, task.id, "code");
       if (!fs.existsSync(cPath)) {
         createWorktree(targetRepo, cPath, codeBranch, baseBranch);
       }
@@ -501,8 +529,8 @@ function ensureJournalWorktreeForTask(config: Config, task: Task): {
   if (!workspaces.journalWorktree) {
     throw new Error(`No journal worktree available for T${task.id}`);
   }
-  const taskSpace = resolveTaskSpace(task.metadata, config);
-  const taskDir = path.join(workspaces.journalWorktree, taskEvidenceDir(task.id, taskSpace.fleetSlug, taskSpace.evidenceMode));
+  const evidenceStore = resolvePrimaryTaskEvidenceStore(task.metadata, config);
+  const taskDir = path.join(workspaces.journalWorktree, taskEvidenceDir(task.id, evidenceStore.fleetSlug, evidenceStore.evidenceMode));
   fs.mkdirSync(taskDir, { recursive: true });
   return { journalWorktree: workspaces.journalWorktree, taskDir };
 }
@@ -522,7 +550,7 @@ function appendJournalEntry(config: Config, task: Task, entry: string): {
   const stamp = new Date().toISOString();
   const block = `\n\n## ${stamp}\n${trimmed}\n`;
   fs.appendFileSync(journalFile, block, "utf-8");
-  commitJournal(journalWorktree, task.id, "journal update");
+  commitJournal(journalWorktree, task.id, "journal update", [taskDir]);
 
   return { journalPath: `${taskDir}${path.sep}`, committed: true };
 }
@@ -538,7 +566,7 @@ function writeJournalArtifact(config: Config, task: Task, name: string, content:
   }
   const filePath = path.join(taskDir, safeName);
   fs.writeFileSync(filePath, content, "utf-8");
-  commitJournal(journalWorktree, task.id, `journal artifact ${safeName}`);
+  commitJournal(journalWorktree, task.id, `journal artifact ${safeName}`, [taskDir]);
   return { journalPath: `${taskDir}${path.sep}`, filePath };
 }
 
@@ -821,12 +849,12 @@ function handleClaimTask(
 
     // The daemon owns worktree creation so the CLI can stay a pure HTTP client.
     const workspace = ensureTaskWorkspaces(config, updated);
-    const updatedTaskSpace = resolveTaskSpace(updated.metadata, config);
+    const updatedEvidenceStores = resolveTaskEvidenceStores(updated.metadata, config);
     const parentTask = updated.parentId ? core.getTask(updated.parentId) : null;
     const parentJournal = parentTask
-      ? getJournalContent(config.journalRepoPath, parentTask.id, resolveTaskSpace(parentTask.metadata, config))
+      ? getJournalContentFromStores(parentTask.id, resolveTaskEvidenceStores(parentTask.metadata, config))
       : null;
-    const siblingFailures = getFailureSummaries(config.journalRepoPath, updated.id, updatedTaskSpace).map((entry) => ({
+    const siblingFailures = getFailureSummariesFromStores(updated.id, updatedEvidenceStores).map((entry) => ({
       taskId: entry.taskId,
       content: truncateText(entry.content, 500),
     }));
@@ -1037,14 +1065,17 @@ function handleGetTaskJournal(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
-    const taskSpace = resolveTaskSpace(task.metadata, config);
-    const fromBranch = getJournalContent(config.journalRepoPath, taskId, taskSpace);
+    const evidenceStores = resolveTaskEvidenceStores(task.metadata, config);
+    const primaryEvidenceStore = evidenceStores[0]!;
+    const fromBranch = getJournalContentFromStores(taskId, evidenceStores);
     if (fromBranch !== null) {
       return { status: 200, body: { taskId, content: fromBranch } };
     }
 
-    const journalWorktree = getWorktreePath(config.worktreeBaseDir, taskId, "journal");
-    const journalFile = path.join(journalWorktree, taskEvidenceDir(taskId, taskSpace.fleetSlug, taskSpace.evidenceMode), "journal.md");
+    const journalWorktree = primaryEvidenceStore.evidenceMode === "inline"
+      ? getWorktreePath(config.worktreeBaseDir, taskId, "code")
+      : getWorktreePath(config.worktreeBaseDir, taskId, "journal");
+    const journalFile = path.join(journalWorktree, taskEvidenceDir(taskId, primaryEvidenceStore.fleetSlug, primaryEvidenceStore.evidenceMode), "journal.md");
     if (fs.existsSync(journalFile)) {
       return { status: 200, body: { taskId, content: fs.readFileSync(journalFile, "utf-8") } };
     }

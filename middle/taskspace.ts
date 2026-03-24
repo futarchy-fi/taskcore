@@ -9,6 +9,10 @@ export interface TaskSpace {
   evidenceMode: EvidenceMode;
 }
 
+export interface TaskEvidenceStore extends TaskSpace {
+  repoPath: string;
+}
+
 interface TaskSpaceOverrides {
   fleetSlug?: unknown;
   fleetKey?: unknown;
@@ -75,6 +79,40 @@ export function inheritTaskSpaceMetadata(
   if (metadata["fleet_key"] == null) metadata["fleet_key"] = parentSpace.fleetKey;
   if (metadata["fleet_id"] == null) metadata["fleet_id"] = parentSpace.fleetId;
   if (metadata["evidence_mode"] == null) metadata["evidence_mode"] = parentSpace.evidenceMode;
+}
+
+
+export function resolvePrimaryTaskEvidenceStore(
+  metadata: Record<string, unknown> | null | undefined,
+  config: Pick<Config, "fleetSlug" | "fleetKey" | "fleetId" | "defaultEvidenceMode" | "journalRepoPath" | "defaultCodeRepo">,
+): TaskEvidenceStore {
+  const taskSpace = resolveTaskSpace(metadata, config);
+  const targetRepo = nonEmptyString(metadata?.["repo"]) ?? nonEmptyString(config.defaultCodeRepo);
+
+  if (taskSpace.evidenceMode === "inline" && targetRepo) {
+    return { ...taskSpace, repoPath: targetRepo };
+  }
+
+  return { ...taskSpace, evidenceMode: "external", repoPath: config.journalRepoPath };
+}
+
+export function resolveTaskEvidenceStores(
+  metadata: Record<string, unknown> | null | undefined,
+  config: Pick<Config, "fleetSlug" | "fleetKey" | "fleetId" | "defaultEvidenceMode" | "journalRepoPath" | "defaultCodeRepo">,
+): TaskEvidenceStore[] {
+  const taskSpace = resolveTaskSpace(metadata, config);
+  const primary = resolvePrimaryTaskEvidenceStore(metadata, config);
+  const stores = [primary];
+
+  if (taskSpace.evidenceMode === "inline" && config.journalRepoPath && config.journalRepoPath !== primary.repoPath) {
+    stores.push({
+      ...taskSpace,
+      evidenceMode: "external",
+      repoPath: config.journalRepoPath,
+    });
+  }
+
+  return stores;
 }
 
 export function taskBranch(taskId: string, fleetSlug = "task"): string {

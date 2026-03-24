@@ -130,6 +130,15 @@ function initRepo(repoPath: string): void {
   execFileSync("git", ["commit", "-m", "init"], { cwd: repoPath, stdio: "ignore" });
 }
 
+function refExists(repoPath: string, ref: string): boolean {
+  try {
+    execFileSync("git", ["rev-parse", "--verify", ref], { cwd: repoPath, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -568,7 +577,7 @@ describe("HTTP API", () => {
     assert.equal(fs.existsSync(path.join(codeWorktree, "README.md")), true);
   });
 
-  test("claim uses fleet-aware branch names and inline journal paths", async () => {
+  test("claim uses inline evidence storage in the code worktree", async () => {
     const repoPath = path.join(tmpDir, "code-repo");
     initRepo(repoPath);
 
@@ -607,25 +616,72 @@ describe("HTTP API", () => {
     const codeWorktree = claimBody.workspace?.codeWorktree!;
     const expectedEvidenceSuffix = `${path.join(".taskcore", "ff-core", "T1")}${path.sep}`;
 
-    assert.equal(
-      execFileSync("git", ["branch", "--show-current"], { cwd: journalWorktree, encoding: "utf-8" }).trim(),
-      "ff-core/T1",
-    );
+    assert.equal(journalWorktree, codeWorktree);
+    assert.equal(fs.existsSync(path.join(config.worktreeBaseDir, "journal-T1")), false);
     assert.equal(
       execFileSync("git", ["branch", "--show-current"], { cwd: codeWorktree, encoding: "utf-8" }).trim(),
       "ff-core/T1",
     );
     assert.equal(journalPath.endsWith(expectedEvidenceSuffix), true);
+    assert.equal(refExists(config.journalRepoPath, "refs/heads/ff-core/T1"), false);
+
+    fs.writeFileSync(path.join(codeWorktree, "WIP.txt"), "uncommitted work\n", "utf-8");
 
     const writeRes = await request("POST", "/tasks/1/journal", {
       entry: "Fleet-aware journal entry",
     });
     assert.equal(writeRes.status, 200);
 
+    const status = execFileSync("git", ["status", "--short"], { cwd: codeWorktree, encoding: "utf-8" });
+    assert.match(status, /\?\? WIP\.txt/);
+
+    const branchJournal = execFileSync(
+      "git",
+      ["show", "ff-core/T1:.taskcore/ff-core/T1/journal.md"],
+      { cwd: codeWorktree, encoding: "utf-8" },
+    );
+    assert.match(branchJournal, /Fleet-aware journal entry/);
+
     const readRes = await request("GET", "/tasks/1/journal");
     assert.equal(readRes.status, 200);
     const readBody = readRes.body as { content: string };
     assert.match(readBody.content, /Fleet-aware journal entry/);
+  });
+
+  test("GET \/tasks\/:id\/journal falls back to legacy external storage for migrated inline reads", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+
+    await request("POST", "/tasks", {
+      title: "Legacy journal fallback",
+      description: "Read should still find legacy external journal content",
+      assignee: "coder",
+      repo: repoPath,
+      skipAnalysis: true,
+    });
+
+    const claimRes = await request("POST", "/tasks/1/claim", {
+      agentId: "coder",
+      source: "test",
+    });
+    assert.equal(claimRes.status, 200);
+
+    const writeRes = await request("POST", "/tasks/1/journal", {
+      entry: "Legacy external journal entry",
+    });
+    assert.equal(writeRes.status, 200);
+    assert.equal(refExists(config.journalRepoPath, "refs/heads/task/T1"), true);
+
+    const patchRes = await request("PATCH", "/tasks/1/metadata", {
+      evidence_mode: "inline",
+      reason: "simulate migrated inline task",
+    });
+    assert.equal(patchRes.status, 200);
+
+    const readRes = await request("GET", "/tasks/1/journal");
+    assert.equal(readRes.status, 200);
+    const readBody = readRes.body as { content: string };
+    assert.match(readBody.content, /Legacy external journal entry/);
   });
 
   test("status done completes execution task directly when no reviewer is configured", async () => {
