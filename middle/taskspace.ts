@@ -29,8 +29,15 @@ export function normalizeFleetSlug(value: unknown, fallback = "task"): string {
   return normalized || fallback;
 }
 
-export function normalizeEvidenceMode(value: unknown, fallback: EvidenceMode = "external"): EvidenceMode {
+export function normalizeEvidenceMode(value: unknown, fallback: EvidenceMode = "inline"): EvidenceMode {
   return value === "inline" || value === "external" ? value : fallback;
+}
+
+export function defaultTaskEvidenceMode(
+  metadata: Record<string, unknown> | null | undefined,
+  config: Pick<Config, "defaultEvidenceMode">,
+): EvidenceMode {
+  return nonEmptyString(metadata?.["repo"]) ? config.defaultEvidenceMode : "external";
 }
 
 export function resolveTaskSpace(
@@ -42,7 +49,7 @@ export function resolveTaskSpace(
     fleetSlug: normalizeFleetSlug(metadata?.["fleet_slug"], defaultFleetSlug),
     fleetKey: nonEmptyString(metadata?.["fleet_key"]) ?? config.fleetKey,
     fleetId: nonEmptyString(metadata?.["fleet_id"]) ?? config.fleetId,
-    evidenceMode: normalizeEvidenceMode(metadata?.["evidence_mode"], config.defaultEvidenceMode),
+    evidenceMode: normalizeEvidenceMode(metadata?.["evidence_mode"], defaultTaskEvidenceMode(metadata, config)),
   };
 }
 

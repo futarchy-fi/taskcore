@@ -96,7 +96,7 @@ async function setup(): Promise<void> {
     fleetSlug: "task",
     fleetKey: "local/task",
     fleetId: "local/task",
-    defaultEvidenceMode: "external",
+    defaultEvidenceMode: "inline",
   };
 
   server = createHttpServer(core, config);
@@ -198,6 +198,68 @@ describe("HTTP API", () => {
     assert.equal(metadata["fleet_key"], "local/task");
     assert.equal(metadata["fleet_id"], "local/task");
     assert.equal(metadata["evidence_mode"], "external");
+  });
+
+  test("POST /tasks defaults repo-backed tasks to inline evidence", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+
+    const createRes = await request("POST", "/tasks", {
+      title: "Inline by default",
+      description: "Managed repos should default to inline evidence",
+      repo: repoPath,
+      skipAnalysis: true,
+    });
+    assert.equal(createRes.status, 201);
+
+    const taskRes = await request("GET", "/tasks/1");
+    assert.equal(taskRes.status, 200);
+    const taskBody = taskRes.body as { task: { metadata: Record<string, unknown> } };
+    assert.equal(taskBody.task.metadata["repo"], repoPath);
+    assert.equal(taskBody.task.metadata["evidence_mode"], "inline");
+
+    const claimRes = await request("POST", "/tasks/1/claim", {
+      agentId: "coder",
+      source: "test",
+      force: true,
+    });
+    assert.equal(claimRes.status, 200);
+    const claimBody = claimRes.body as {
+      workspace: { evidenceWorktree: string; codeWorktree: string; evidencePath: string };
+    };
+    assert.equal(claimBody.workspace.evidenceWorktree, claimBody.workspace.codeWorktree);
+    assert.match(claimBody.workspace.evidencePath, /\.taskcore\/task\/T1\/$/);
+  });
+
+  test("POST /tasks preserves explicit external evidence override for repo-backed tasks", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+
+    const createRes = await request("POST", "/tasks", {
+      title: "External override",
+      description: "Exceptional repos can opt back into external evidence",
+      repo: repoPath,
+      evidenceMode: "external",
+      skipAnalysis: true,
+    });
+    assert.equal(createRes.status, 201);
+
+    const taskRes = await request("GET", "/tasks/1");
+    assert.equal(taskRes.status, 200);
+    const taskBody = taskRes.body as { task: { metadata: Record<string, unknown> } };
+    assert.equal(taskBody.task.metadata["evidence_mode"], "external");
+
+    const claimRes = await request("POST", "/tasks/1/claim", {
+      agentId: "coder",
+      source: "test",
+      force: true,
+    });
+    assert.equal(claimRes.status, 200);
+    const claimBody = claimRes.body as {
+      workspace: { evidenceWorktree: string; codeWorktree: string; evidencePath: string };
+    };
+    assert.notEqual(claimBody.workspace.evidenceWorktree, claimBody.workspace.codeWorktree);
+    assert.match(claimBody.workspace.evidencePath, /tasks\/T1\/$/);
   });
 
   test("POST /tasks inherits repo, base branch, and fleet metadata from parent", async () => {
@@ -676,6 +738,7 @@ describe("HTTP API", () => {
       description: "Read should still find legacy external journal content",
       assignee: "coder",
       repo: repoPath,
+      evidenceMode: "external",
       skipAnalysis: true,
     });
 

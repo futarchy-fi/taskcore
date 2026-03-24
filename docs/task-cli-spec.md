@@ -179,7 +179,12 @@ task create <title> --description <desc>
     [--priority <priority>] [--depends-on <id>,<id>]
     [--informed <target>,<target>]
     [--repo <path>] [--base-branch <branch>]
+    [--evidence-mode inline|external]
 ```
+
+Repo-backed tasks now default to inline committed evidence under
+`.taskcore/<fleet>/T<id>/` in the target repo. Use `--evidence-mode external`
+only for exceptional repos that must keep evidence in the external journal repo.
 
 **Output** (context):
 - Created task ID, phase, condition
@@ -206,8 +211,8 @@ Fence: 48
 <full task description>
 
 ## Your Workspace
-  Journal: /tmp/taskcore-worktrees/journal-T842/tasks/T842/
-  Code:    /tmp/taskcore-worktrees/code-T842/
+  Evidence: /tmp/taskcore-worktrees/code-T842/.taskcore/task/T842/
+  Code:     /tmp/taskcore-worktrees/code-T842/
 
   cd /tmp/taskcore-worktrees/code-T842/
 
@@ -263,7 +268,7 @@ Default: 15 minutes. Accepts: `10m`, `30m`, `1h`.
 
 ### 3.3 Status Transitions
 
-All operate on the current task (from `.task` context).
+All operate on the current task (from `.task/context.json`).
 
 #### `task submit <evidence>`
 

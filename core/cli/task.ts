@@ -221,6 +221,16 @@ function parseDurationMs(raw: string | undefined, fallbackMs: number): number {
   return amount * multiplier;
 }
 
+function parseEvidenceModeFlag(
+  flags: Record<string, FlagValue>,
+  key = "evidence-mode",
+): "external" | "inline" | undefined {
+  const value = getFlagString(flags, key);
+  if (value === undefined) return undefined;
+  if (value === "external" || value === "inline") return value;
+  throw new CliError(`Invalid --${key} value: ${value}. Use 'inline' or 'external'.`, 1);
+}
+
 function findTaskContextFile(startDir: string): string | null {
   let current = path.resolve(startDir);
 
@@ -1428,6 +1438,7 @@ async function cmdDo(argv: string[], jsonMode: boolean): Promise<void> {
   const reviewer = getFlagString(flags, "reviewer");
   const informed = getFlagList(flags, "informed");
   const repo = getFlagString(flags, "repo");
+  const evidenceMode = parseEvidenceModeFlag(flags);
   const dependsOn = parseDependsOn(flags);
   const parent = getFlagString(flags, "parent");
 
@@ -1436,6 +1447,7 @@ async function cmdDo(argv: string[], jsonMode: boolean): Promise<void> {
   if (reviewer) body["reviewer"] = reviewer;
   if (informed.length > 0) body["informed"] = informed;
   if (repo) body["repo"] = repo;
+  if (evidenceMode) body["evidenceMode"] = evidenceMode;
   if (dependsOn.length > 0) body["dependsOn"] = dependsOn;
   if (parent) body["parentId"] = normalizeTaskId(parent);
 
@@ -1567,6 +1579,7 @@ async function cmdCreate(argv: string[], jsonMode: boolean): Promise<void> {
   const dependsOn = parseDependsOn(flags);
   const repo = getFlagString(flags, "repo");
   const baseBranch = getFlagString(flags, "base-branch");
+  const evidenceMode = parseEvidenceModeFlag(flags);
   const parent = getFlagString(flags, "parent");
   const skipAnalysis = getFlagBool(flags, "skip-analysis");
 
@@ -1578,6 +1591,7 @@ async function cmdCreate(argv: string[], jsonMode: boolean): Promise<void> {
   if (dependsOn.length > 0) body["dependsOn"] = dependsOn;
   if (repo) body["repo"] = repo;
   if (baseBranch) body["baseBranch"] = baseBranch;
+  if (evidenceMode) body["evidenceMode"] = evidenceMode;
   if (parent) body["parentId"] = normalizeTaskId(parent);
   if (skipAnalysis) body["skipAnalysis"] = true;
 
@@ -2958,6 +2972,7 @@ const subcommandHelp: Record<string, string> = {
     "  --reviewer <agent>     Set reviewer (submit sends for review)",
     "  --informed <ids>       Comma-separated agents to notify on completion",
     "  --repo <repo>          Repository for this task",
+    "  --evidence-mode <m>    Evidence mode: inline (default for repo tasks) or external",
     "  --depends-on <ids>     Comma-separated task IDs this depends on",
     "  --parent <id>          Parent task ID",
     "",
@@ -2988,6 +3003,7 @@ const subcommandHelp: Record<string, string> = {
     "  --depends-on <ids>     Comma-separated task IDs this depends on",
     "  --repo <repo>          Repository for this task",
     "  --base-branch <branch> Base branch for code worktree",
+    "  --evidence-mode <m>    Evidence mode: inline (default for repo tasks) or external",
     "  --parent <id>          Parent task ID",
     "  --skip-analysis        Skip analysis, start in execution phase",
   ].join("\n"),

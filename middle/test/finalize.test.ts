@@ -242,7 +242,7 @@ function makeConfig(tmpDir: string, defaultCodeRepo: string): Config {
     fleetSlug: "task",
     fleetKey: "local/task",
     fleetId: "local/task",
-    defaultEvidenceMode: "external",
+    defaultEvidenceMode: "inline",
   };
 }
 

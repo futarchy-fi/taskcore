@@ -111,6 +111,6 @@ export function loadConfig(): Config {
     fleetSlug,
     fleetKey,
     fleetId,
-    defaultEvidenceMode: envEvidenceMode("TASKCORE_EVIDENCE_MODE", "external"),
+    defaultEvidenceMode: envEvidenceMode("TASKCORE_EVIDENCE_MODE", "inline"),
   };
 }

@@ -38,7 +38,7 @@ test("buildPrompt points work tasks at evidence paths", () => {
     fleetSlug: "task",
     fleetKey: "local/task",
     fleetId: "local/task",
-    defaultEvidenceMode: "external",
+    defaultEvidenceMode: "inline",
     journalRepoPath: path.join(tmpDir, "journal"),
   } as never;
 

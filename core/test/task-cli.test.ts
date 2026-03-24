@@ -140,7 +140,7 @@ async function setup(): Promise<void> {
     fleetSlug: "task",
     fleetKey: "local/task",
     fleetId: "local/task",
-    defaultEvidenceMode: "external",
+    defaultEvidenceMode: "inline",
   };
 
   server = createHttpServer(core, config);
@@ -224,4 +224,54 @@ ${worktree.stderr}`);
   assert.match(worktree.stdout, /Evidence:/);
   assert.doesNotMatch(worktree.stdout, /Journal:/);
   assert.match(worktree.stdout, /\.taskcore\/ff-core\/T1\//);
+});
+
+test("task create preserves explicit external override for repo tasks", async () => {
+  const repoPath = path.join(tmpDir, "code-repo");
+  initRepo(repoPath);
+
+  const env = {
+    ...process.env,
+    HOME: tmpDir,
+    ORCHESTRATOR_PORT: String(port),
+    TASKCORE_AGENT_ID: "coder",
+  };
+
+  const create = await runCli([
+    "create",
+    "External override",
+    "--description",
+    "Keep evidence in the external journal repo",
+    "--repo",
+    repoPath,
+    "--evidence-mode",
+    "external",
+  ], {
+    cwd: repoRoot,
+    env,
+  });
+  assert.equal(create.status, 0, `stdout:
+${create.stdout}
+
+stderr:
+${create.stderr}`);
+
+  const taskRes = await request("GET", "/tasks/1");
+  assert.equal(taskRes.status, 200);
+  const taskBody = taskRes.body as { task: { metadata: Record<string, unknown> } };
+  assert.equal(taskBody.task.metadata["repo"], repoPath);
+  assert.equal(taskBody.task.metadata["evidence_mode"], "external");
+
+  const claim = await runCli(["claim", "1"], {
+    cwd: repoRoot,
+    env,
+  });
+  assert.equal(claim.status, 0, `stdout:
+${claim.stdout}
+
+stderr:
+${claim.stderr}`);
+  assert.match(claim.stdout, /Evidence:/);
+  assert.match(claim.stdout, /tasks\/T1\//);
+  assert.doesNotMatch(claim.stdout, /\.taskcore\/task\/T1\//);
 });

@@ -13,6 +13,7 @@
     "test:all": "tsx --test core/test/*.test.ts middle/test/*.test.ts",
     "daemon": "node --import tsx middle/daemon.ts",
     "migrate": "node --import tsx middle/migrate.ts",
+    "migrate:inline-evidence": "node --import tsx scripts/migrate-inline-evidence.ts",
     "task": "node --import tsx core/cli/task.ts"
   },
   "dependencies": {
