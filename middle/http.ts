@@ -147,6 +147,7 @@ interface ClaimBody {
 interface TaskCreateBody {
   title: string;
   description: string;
+  agentId?: string;
   assignee?: string;
   reviewer?: string;
   consulted?: string;
@@ -753,6 +754,14 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+function requireAgentId(body: Record<string, unknown> | null | undefined): string | RouteResult {
+  const agentId = typeof body?.["agentId"] === "string" ? body["agentId"].trim() : "";
+  if (!agentId) {
+    return { status: 400, body: { error: "missing_agent_id", message: "agentId is required" } };
+  }
+  return agentId;
+}
+
 // POST /tasks/:id/claim — atomically lease+start+mark claim metadata
 function handleClaimTask(
   core: Core,
@@ -931,7 +940,7 @@ function handleReleaseTask(
 ): RouteDef["handler"] {
   return async (_req, params, body) => {
     const taskId = params["id"]!;
-    const b = body as { fenceToken?: number; reason?: string; workPerformed?: boolean };
+    const b = body as { fenceToken?: number; reason?: string; workPerformed?: boolean; agentId?: string };
 
     const task = core.getTask(taskId);
     if (!task) {
@@ -964,7 +973,7 @@ function handleReleaseTask(
       reason,
       phase: task.phase,
       workPerformed,
-      source: { type: "agent", id: task.leasedTo ?? "unknown" },
+      source: { type: "agent", id: (typeof b.agentId === "string" && b.agentId.trim()) || task.leasedTo || "unknown" },
     };
 
     const err = submitOrError(core, event);
@@ -1284,6 +1293,8 @@ function handleCreateTask(
     if (!b.title || !b.description) {
       return { status: 400, body: { error: "missing_fields", message: "title and description required" } };
     }
+    const agentId = requireAgentId(b as unknown as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
 
     // Validate role fields against registry
     const roleErr = validateMetadataRoles(registry, {
@@ -1364,7 +1375,7 @@ function handleCreateTask(
         informed: b.informed ?? null,
         repo: b.repo ?? null,
         base_branch: b.baseBranch ?? b.base_branch ?? null,
-        createdBy: "http-api",
+        createdBy: agentId,
         createdAt: new Date().toISOString(),
         // Phase 3 guardrail: auto-set planRequired for high/critical tasks
         // unless explicitly opted out with planRequired: false
@@ -1373,7 +1384,7 @@ function handleCreateTask(
           ? { planRequired: true }
           : {}),
       },
-      source: { type: "middle", id: "daemon" },
+      source: { type: "agent", id: agentId },
     };
 
     const err = submitOrError(core, event);
@@ -1422,7 +1433,7 @@ function handleStatusUpdate(
 ): RouteDef["handler"] {
   return async (_req, params, body) => {
     const taskId = params["id"]!;
-    const b = body as StatusUpdateBody;
+    const b = body as StatusUpdateBody & { agentId?: string };
     const task = core.getTask(taskId);
 
     if (!task) {
@@ -1432,9 +1443,15 @@ function handleStatusUpdate(
       return { status: 409, body: { error: "terminal", message: `Task ${taskId} is already ${task.terminal}` } };
     }
 
+    const agentId = requireAgentId(b as unknown as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
+
     const now = Date.now();
     const fenceToken = task.currentFenceToken;
-    const ctx = agentContextFor(task);
+    const ctx = {
+      ...agentContextFor(task),
+      agentId,
+    };
 
     switch (b.status) {
       case "review":
@@ -1473,7 +1490,7 @@ function handleReparent(
 ): RouteDef["handler"] {
   return async (_req, params, body) => {
     const taskId = params["id"]!;
-    const b = body as { newParentId?: string };
+    const b = body as { newParentId?: string; agentId?: string };
 
     if (!b.newParentId) {
       return { status: 400, body: { error: "missing_fields", message: "newParentId required" } };
@@ -1489,6 +1506,9 @@ function handleReparent(
       return { status: 404, body: { error: "not_found", message: `New parent task ${b.newParentId} not found` } };
     }
 
+    const agentId = requireAgentId(b as unknown as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
+
     const event: TaskReparented = {
       type: "TaskReparented",
       taskId,
@@ -1497,7 +1517,7 @@ function handleReparent(
       newParentId: b.newParentId,
       oldRootId: task.rootId,
       newRootId: newParent.rootId,
-      source: { type: "middle", id: "daemon" },
+      source: { type: "agent", id: agentId },
     };
 
     const err = submitOrError(core, event);
@@ -1516,7 +1536,7 @@ function handleRevive(
 ): RouteDef["handler"] {
   return async (_req, params, body) => {
     const taskId = params["id"]!;
-    const b = body as { phase?: string; resetAttempts?: string[]; reason?: string };
+    const b = body as { phase?: string; resetAttempts?: string[]; reason?: string; agentId?: string };
 
     const task = core.getTask(taskId);
     if (!task) {
@@ -1532,6 +1552,9 @@ function handleRevive(
     const resetAttempts = (b.resetAttempts ?? [phase]) as ("analysis" | "execution" | "review")[];
     const reason = b.reason ?? "manual revive";
 
+    const agentId = requireAgentId(b as unknown as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
+
     const event: TaskRevived = {
       type: "TaskRevived",
       taskId,
@@ -1539,7 +1562,7 @@ function handleRevive(
       phase,
       resetAttempts,
       reason,
-      source: { type: "middle", id: "daemon" },
+      source: { type: "agent", id: agentId },
     };
 
     const err = submitOrError(core, event);
@@ -1579,7 +1602,8 @@ function handleBudgetIncrease(
       return { status: 400, body: { error: "missing_reason", message: "reason is required" } };
     }
 
-    const budgetAgentId = typeof b.agentId === "string" ? b.agentId.trim() : "";
+    const budgetAgentId = requireAgentId(b as unknown as Record<string, unknown>);
+    if (typeof budgetAgentId !== "string") return budgetAgentId;
     const event: BudgetIncreased = {
       type: "BudgetIncreased",
       taskId,
@@ -1587,7 +1611,7 @@ function handleBudgetIncrease(
       attemptBudgetIncrease: b.attemptBudgetIncrease ?? null,
       costBudgetIncrease: b.costBudgetIncrease ?? 0,
       reason,
-      source: { type: budgetAgentId ? "agent" : "middle", id: budgetAgentId || "daemon" },
+      source: { type: "agent", id: budgetAgentId },
     };
 
     const err = submitOrError(core, event);
@@ -1620,6 +1644,9 @@ function handleMetadataUpdate(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
+    const agentId = requireAgentId(b);
+    if (typeof agentId !== "string") return agentId;
+
     // Validate role fields against registry
     const roleErr = validateMetadataRoles(registry, b);
     if (roleErr) {
@@ -1633,7 +1660,7 @@ function handleMetadataUpdate(
 
     const patch: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(b)) {
-      if (key === "reason") continue;
+      if (key === "reason" || key === "agentId") continue;
       patch[key] = value;
     }
 
@@ -1647,7 +1674,7 @@ function handleMetadataUpdate(
       ts: Date.now(),
       patch,
       reason,
-      source: { type: "middle", id: "daemon" },
+      source: { type: "agent", id: agentId },
     };
 
     const err = submitOrError(core, event);
@@ -2279,8 +2306,10 @@ function applyDecomposeTransition(
 function handleDecomposeStart(
   core: Core,
 ): RouteDef["handler"] {
-  return async (_req, params, _body) => {
+  return async (_req, params, body) => {
     const taskId = params["id"]!;
+    const agentId = requireAgentId(body as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
     const task = core.getTask(taskId);
 
     if (!task) {
@@ -2355,6 +2384,8 @@ function handleDecomposeAddChild(
 ): RouteDef["handler"] {
   return async (_req, params, body) => {
     const taskId = params["id"]!;
+    const agentId = requireAgentId(body as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
     const pending = pendingDecompositions.get(taskId);
 
     if (!pending) {
@@ -2500,6 +2531,8 @@ function handleDecomposeCommit(
 ): RouteDef["handler"] {
   return async (_req, params, body) => {
     const taskId = params["id"]!;
+    const agentId = requireAgentId(body as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
     const pending = pendingDecompositions.get(taskId);
 
     if (!pending) {
@@ -2538,7 +2571,10 @@ function handleDecomposeCommit(
     // Transition from analysis.active if needed (same logic as handleDecompose)
     if (task.phase === "analysis" && task.condition === "active") {
       const fenceToken = task.currentFenceToken;
-      const ctx = agentContextFor(task);
+      const ctx = {
+        ...agentContextFor(task),
+        agentId,
+      };
 
       const pt: PhaseTransition = {
         type: "PhaseTransition", taskId, ts: now,
@@ -2699,8 +2735,10 @@ function handleDecomposeCommit(
 function handleDecomposeCancel(
   core: Core,
 ): RouteDef["handler"] {
-  return async (_req, params) => {
+  return async (_req, params, body) => {
     const taskId = params["id"]!;
+    const agentId = requireAgentId(body as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
     const task = core.getTask(taskId);
     if (!task) {
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
@@ -2758,7 +2796,9 @@ function handleDecompose(
 ): RouteDef["handler"] {
   return async (_req, params, body) => {
     const taskId = params["id"]!;
-    const b = body as DecomposeBody;
+    const b = body as DecomposeBody & { agentId?: string };
+    const agentId = requireAgentId(b as unknown as Record<string, unknown>);
+    if (typeof agentId !== "string") return agentId;
 
     if (!b.children || !Array.isArray(b.children) || b.children.length === 0) {
       return { status: 400, body: { error: "missing_children", message: "children array required with at least one child" } };
@@ -2778,7 +2818,10 @@ function handleDecompose(
     if (task.phase === "analysis" && task.condition === "active") {
       // Chain internal events: analysis.active → decomposition.ready → leased → active
       const fenceToken = task.currentFenceToken;
-      const ctx = agentContextFor(task);
+      const ctx = {
+        ...agentContextFor(task),
+        agentId,
+      };
 
       // 1. PhaseTransition to decomposition.ready
       const pt: PhaseTransition = {
@@ -2822,7 +2865,10 @@ function handleDecompose(
 
     // Task is now in decomposition.active — create children
     const fenceToken = task.currentFenceToken;
-    const ctx = agentContextFor(task);
+    const ctx = {
+      ...agentContextFor(task),
+      agentId,
+    };
     const version = task.decompositionVersion + 1;
 
     // Validate total cost doesn't exceed remaining budget
