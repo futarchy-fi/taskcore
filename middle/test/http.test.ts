@@ -60,7 +60,7 @@ function request(
 async function setup(): Promise<void> {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskcore-test-"));
   dbPath = path.join(tmpDir, "test.db");
-  port = 18800 + Math.floor(Math.random() * 1000);
+  port = 0;
   const journalRepoPath = path.join(tmpDir, "journal");
   const worktreeBaseDir = path.join(tmpDir, "worktrees");
   const workspaceDir = path.join(tmpDir, "workspace");
@@ -93,12 +93,21 @@ async function setup(): Promise<void> {
     journalRepoPath,
     worktreeBaseDir,
     runtimeFile: "",
+    fleetSlug: "task",
+    fleetKey: "local/task",
+    fleetId: "local/task",
+    defaultEvidenceMode: "external",
   };
 
   server = createHttpServer(core, config);
   await new Promise<void>((resolve) => {
     server.listen(port, "127.0.0.1", resolve);
   });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("expected HTTP server to bind to an ephemeral port");
+  }
+  port = address.port;
 }
 
 async function teardown(): Promise<void> {
@@ -149,6 +158,57 @@ describe("HTTP API", () => {
     const body = res.body as Record<string, unknown>;
     assert.equal(body["taskId"], "1");
     assert.equal(body["status"], "created");
+  });
+
+  test("POST /tasks stamps default fleet metadata", async () => {
+    await request("POST", "/tasks", {
+      title: "Fleet defaults",
+      description: "Verify default fleet metadata",
+    });
+
+    const res = await request("GET", "/tasks/1");
+    assert.equal(res.status, 200);
+    const body = res.body as { task: { metadata: Record<string, unknown> } };
+    const metadata = body.task.metadata;
+    assert.equal(metadata["fleet_slug"], "task");
+    assert.equal(metadata["fleet_key"], "local/task");
+    assert.equal(metadata["fleet_id"], "local/task");
+    assert.equal(metadata["evidence_mode"], "external");
+  });
+
+  test("POST /tasks inherits repo, base branch, and fleet metadata from parent", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+
+    const parentRes = await request("POST", "/tasks", {
+      title: "Parent task",
+      description: "Parent with task space metadata",
+      repo: repoPath,
+      baseBranch: "develop",
+      fleetSlug: "ff-core",
+      fleetKey: "github/futarchy-fi/core-fleet",
+      fleetId: "fleet-001",
+      evidenceMode: "inline",
+    });
+    assert.equal(parentRes.status, 201);
+
+    const childRes = await request("POST", "/tasks", {
+      title: "Child task",
+      description: "Should inherit parent task-space metadata",
+      parentId: "1",
+    });
+    assert.equal(childRes.status, 201);
+
+    const res = await request("GET", "/tasks/2");
+    assert.equal(res.status, 200);
+    const body = res.body as { task: { metadata: Record<string, unknown> } };
+    const metadata = body.task.metadata;
+    assert.equal(metadata["repo"], repoPath);
+    assert.equal(metadata["base_branch"], "develop");
+    assert.equal(metadata["fleet_slug"], "ff-core");
+    assert.equal(metadata["fleet_key"], "github/futarchy-fi/core-fleet");
+    assert.equal(metadata["fleet_id"], "fleet-001");
+    assert.equal(metadata["evidence_mode"], "inline");
   });
 
   test("GET /tasks/:id returns the task", async () => {
@@ -506,6 +566,66 @@ describe("HTTP API", () => {
       "task/T1",
     );
     assert.equal(fs.existsSync(path.join(codeWorktree, "README.md")), true);
+  });
+
+  test("claim uses fleet-aware branch names and inline journal paths", async () => {
+    const repoPath = path.join(tmpDir, "code-repo");
+    initRepo(repoPath);
+
+    const createRes = await request("POST", "/tasks", {
+      title: "Fleet-aware claim",
+      description: "Claim should use fleet-aware branches and inline evidence paths",
+      assignee: "coder",
+      repo: repoPath,
+      fleetSlug: "ff-core",
+      evidenceMode: "inline",
+      skipAnalysis: true,
+    });
+    assert.equal(createRes.status, 201);
+
+    const claimRes = await request("POST", "/tasks/1/claim", {
+      agentId: "coder",
+      source: "test",
+    });
+    assert.equal(claimRes.status, 200);
+
+    const claimBody = claimRes.body as {
+      workspace?: {
+        journalWorktree?: string | null;
+        journalPath?: string | null;
+        codeWorktree?: string | null;
+      };
+      warnings?: string[];
+    };
+    assert.ok(claimBody.workspace?.journalWorktree);
+    assert.ok(claimBody.workspace?.journalPath);
+    assert.ok(claimBody.workspace?.codeWorktree);
+    assert.deepEqual(claimBody.warnings ?? [], []);
+
+    const journalWorktree = claimBody.workspace?.journalWorktree!;
+    const journalPath = claimBody.workspace?.journalPath!;
+    const codeWorktree = claimBody.workspace?.codeWorktree!;
+    const expectedEvidenceSuffix = `${path.join(".taskcore", "ff-core", "T1")}${path.sep}`;
+
+    assert.equal(
+      execFileSync("git", ["branch", "--show-current"], { cwd: journalWorktree, encoding: "utf-8" }).trim(),
+      "ff-core/T1",
+    );
+    assert.equal(
+      execFileSync("git", ["branch", "--show-current"], { cwd: codeWorktree, encoding: "utf-8" }).trim(),
+      "ff-core/T1",
+    );
+    assert.equal(journalPath.endsWith(expectedEvidenceSuffix), true);
+
+    const writeRes = await request("POST", "/tasks/1/journal", {
+      entry: "Fleet-aware journal entry",
+    });
+    assert.equal(writeRes.status, 200);
+
+    const readRes = await request("GET", "/tasks/1/journal");
+    assert.equal(readRes.status, 200);
+    const readBody = readRes.body as { content: string };
+    assert.match(readBody.content, /Fleet-aware journal entry/);
   });
 
   test("status done completes execution task directly when no reviewer is configured", async () => {

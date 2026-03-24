@@ -31,6 +31,34 @@ test("task workspace bootstrap stays silent on stderr for fresh branches", () =>
   assert.equal(result.stderr.trim(), "");
 });
 
+
+test("createTaskBranch supports fleet-aware inline evidence paths", () => {
+  const script = [
+    'import { execFileSync } from "node:child_process";',
+    'import * as fs from "node:fs";',
+    'import * as os from "node:os";',
+    'import * as path from "node:path";',
+    `import { initJournalRepo, createTaskBranch } from ${JSON.stringify(journalModuleUrl)};`,
+    'const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskcore-worktree-inline-"));',
+    'const repoPath = path.join(tmpDir, "journal");',
+    'initJournalRepo(repoPath);',
+    'createTaskBranch(repoPath, "1", null, { fleetSlug: "ff-core", evidenceMode: "inline" });',
+    'const branch = execFileSync("git", ["branch", "--show-current"], { cwd: repoPath, encoding: "utf-8" }).trim();',
+    'if (branch !== "main") throw new Error(`unexpected current branch ${branch}`);',
+    'const branches = execFileSync("git", ["branch", "--format=%(refname:short)"], { cwd: repoPath, encoding: "utf-8" });',
+    'if (!branches.trim().split("\\n").includes("ff-core/T1")) throw new Error(`missing branch list entry: ${branches}`);',
+    'const journalContent = execFileSync("git", ["show", "ff-core/T1:.taskcore/ff-core/T1/journal.md"], { cwd: repoPath, encoding: "utf-8" });',
+    'if (!journalContent.includes("# T1 Journal")) throw new Error(`unexpected journal content: ${journalContent}`);',
+  ].join("\n");
+
+  const result = spawnSync(process.execPath, ["--import", "tsx", "-e", script], {
+    cwd: repoRoot,
+    encoding: "utf-8",
+  });
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
 test("createWorktree falls back to repo HEAD when start point is missing", () => {
   const script = [
     'import { execFileSync } from "node:child_process";',

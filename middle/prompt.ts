@@ -8,6 +8,7 @@ import {
   getJournalContent,
   getFailureSummaries,
 } from "./journal.js";
+import { taskEvidenceDir, resolveTaskSpace } from "./taskspace.js";
 import { getWorktreePath } from "./worktree.js";
 
 // ---------------------------------------------------------------------------
@@ -98,9 +99,12 @@ function buildWorkPrompt(core: Core, task: Task, config: Config, overrides?: Pro
   }
 
   // Parent context (if task has a parent, load the parent's journal)
-  const parentId = task.metadata["parentId"] as string | undefined;
+  const parentId = task.parentId ?? (task.metadata["parentId"] as string | undefined);
+  const taskSpace = resolveTaskSpace(task.metadata, config);
   if (parentId) {
-    const parentJournal = getJournalContent(config.journalRepoPath, parentId);
+    const parentTask = core.getTask(parentId);
+    const parentTaskSpace = parentTask ? resolveTaskSpace(parentTask.metadata, config) : taskSpace;
+    const parentJournal = getJournalContent(config.journalRepoPath, parentId, parentTaskSpace);
     if (parentJournal) {
       sections.push("## Parent Context");
       sections.push("");
@@ -117,7 +121,7 @@ function buildWorkPrompt(core: Core, task: Task, config: Config, overrides?: Pro
   }
 
   // Sibling failure summaries (from unmerged branches of the same task)
-  const siblingFailures = getFailureSummaries(config.journalRepoPath, task.id);
+  const siblingFailures = getFailureSummaries(config.journalRepoPath, task.id, taskSpace);
   if (siblingFailures.length > 0) {
     sections.push("## Sibling Failures");
     sections.push("");
@@ -142,7 +146,7 @@ function buildWorkPrompt(core: Core, task: Task, config: Config, overrides?: Pro
   // Workspace paths — use actual worktree paths when available
   const journalBase = overrides?.journalWorktreePath
     ?? getWorktreePath(config.worktreeBaseDir, task.id, "journal");
-  const journalPath = `${journalBase}/tasks/T${task.id}/`;
+  const journalPath = `${path.join(journalBase, taskEvidenceDir(task.id, taskSpace.fleetSlug, taskSpace.evidenceMode))}${path.sep}`;
   const hasRepo = !!(task.metadata["repo"] || config.defaultCodeRepo);
   const codeWorktree = overrides?.codeWorktreePath
     ?? (hasRepo
@@ -242,7 +246,7 @@ function buildReviewPrompt(core: Core, task: Task, config: Config): string {
   }
 
   // Journal content from the task's branch
-  const journalContent = getJournalContent(config.journalRepoPath, task.id);
+  const journalContent = getJournalContent(config.journalRepoPath, task.id, resolveTaskSpace(task.metadata, config));
   if (journalContent) {
     sections.push("## Agent Journal");
     sections.push("");

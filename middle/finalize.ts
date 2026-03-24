@@ -7,7 +7,7 @@ import type {
   Task,
 } from "../core/types.js";
 import type { Config } from "./config.js";
-import { taskBranch } from "./journal.js";
+import { resolveTaskSpace, taskBranch } from "./taskspace.js";
 
 // ---------------------------------------------------------------------------
 // Artifact verification for task completion
@@ -65,12 +65,13 @@ export function verifyArtifacts(
     };
   }
 
-  const branch = taskBranch(task.id);
+  const taskSpace = resolveTaskSpace(task.metadata, config);
+  const branch = taskBranch(task.id, taskSpace.fleetSlug);
   const parentId =
     task.parentId ??
     (task.metadata["parentId"] as string | undefined) ??
     null;
-  const baseBranch = parentId ? taskBranch(parentId) : "main";
+  const baseBranch = parentId ? taskBranch(parentId, taskSpace.fleetSlug) : "main";
 
   // Check if the task branch exists
   if (!branchExistsInRepo(repoPath, branch)) {

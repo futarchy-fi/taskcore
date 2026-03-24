@@ -88,6 +88,41 @@ test("verifyArtifacts keeps explicit repo tasks strict when the task branch is m
   assert.match(verification.reason, /does not exist/i);
 });
 
+test("verifyArtifacts resolves fleet-aware task branches", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "finalize-test-"));
+  tempDirs.push(tmpDir);
+
+  const repoPath = path.join(tmpDir, "workspace");
+  fs.mkdirSync(repoPath, { recursive: true });
+  initRepo(repoPath);
+
+  execFileSync("git", ["checkout", "-b", "ff-core/T1303"], { cwd: repoPath, stdio: "ignore" });
+  fs.writeFileSync(path.join(repoPath, "feature.txt"), "inline evidence\n", "utf-8");
+  execFileSync("git", ["add", "feature.txt"], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "task work"], { cwd: repoPath, stdio: "ignore" });
+  execFileSync("git", ["checkout", "main"], { cwd: repoPath, stdio: "ignore" });
+
+  const task = makeTask({
+    id: "1303",
+    metadata: {
+      repo: repoPath,
+      fleet_slug: "ff-core",
+    },
+  });
+  const config = makeConfig(tmpDir, repoPath);
+
+  const verification = verifyArtifacts(task, config);
+
+  assert.equal(verification.passed, true);
+  assert.match(verification.reason, /commit\(s\) ahead of main/i);
+  const codeEvidence = verification.evidence.find((entry) => entry.kind === "code");
+  assert.equal(codeEvidence?.kind, "code");
+  if (codeEvidence?.kind === "code") {
+    assert.equal(codeEvidence.branch, "ff-core/T1303");
+    assert.equal(codeEvidence.baseRef, "main");
+  }
+});
+
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
     id: "1",
@@ -169,6 +204,10 @@ function makeConfig(tmpDir: string, defaultCodeRepo: string): Config {
     journalRepoPath: path.join(tmpDir, "journal"),
     worktreeBaseDir: path.join(tmpDir, "worktrees"),
     defaultCodeRepo,
+    fleetSlug: "task",
+    fleetKey: "local/task",
+    fleetId: "local/task",
+    defaultEvidenceMode: "external",
   };
 }
 

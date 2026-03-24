@@ -2,10 +2,24 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { StateRef } from "../core/types.js";
+import type { EvidenceMode } from "./config.js";
+import {
+  parseTaskBranch,
+  taskBranch,
+  taskBranchPattern,
+  taskEvidenceDir,
+  taskFailureSummaryFile,
+  taskJournalFile,
+} from "./taskspace.js";
 
 // ---------------------------------------------------------------------------
 // Journal repo — one branch per task, failure summaries as files
 // ---------------------------------------------------------------------------
+
+interface TaskSpaceOptions {
+  fleetSlug?: string;
+  evidenceMode?: EvidenceMode;
+}
 
 /**
  * Initialize the journal git repo. Idempotent — no-op if already initialized.
@@ -27,36 +41,35 @@ export function initJournalRepo(repoPath: string): void {
 }
 
 /**
- * Create a branch `task/T{id}` with an initial journal directory.
- * If parentTaskId is given, branches from `task/T{parentId}` tip;
- * otherwise branches from main.
+ * Create a fleet-namespaced branch for the task with an initial evidence directory.
+ * If parentTaskId is given, branch from the parent task branch; otherwise from main.
  */
 export function createTaskBranch(
   repoPath: string,
   taskId: string,
   parentTaskId?: string | null,
+  options: TaskSpaceOptions = {},
 ): void {
-  const branch = taskBranch(taskId);
+  const fleetSlug = options.fleetSlug ?? "task";
+  const evidenceMode = options.evidenceMode ?? "external";
+  const branch = taskBranch(taskId, fleetSlug);
 
-  // Already exists — idempotent
   if (branchExists(repoPath, branch)) return;
 
   const startPoint = parentTaskId
-    ? taskBranch(parentTaskId)
+    ? taskBranch(parentTaskId, fleetSlug)
     : "main";
 
-  // Verify start point exists, fall back to main
   const base = branchExists(repoPath, startPoint) ? startPoint : "main";
 
   git(repoPath, ["checkout", "-b", branch, base]);
 
-  const taskDir = path.join(repoPath, "tasks", `T${taskId}`);
+  const taskDir = path.join(repoPath, taskEvidenceDir(taskId, fleetSlug, evidenceMode));
   ensureDir(taskDir);
   writeFile(path.join(taskDir, "journal.md"), `# T${taskId} Journal\n`);
   git(repoPath, ["add", "."]);
   git(repoPath, ["commit", "-m", `T${taskId}: init journal`]);
 
-  // Return to main to keep the repo in a clean state
   git(repoPath, ["checkout", "main"]);
 }
 
@@ -68,7 +81,6 @@ export function commitJournal(
   taskId: string,
   message: string,
 ): void {
-  // Only commit if there are changes
   const status = git(worktreePath, ["status", "--porcelain"]);
   if (!status.trim()) return;
 
@@ -84,7 +96,10 @@ export function writeFailureSummary(
   taskId: string,
   summary: { whatFailed: string; whatWasLearned: string },
 ): void {
-  const taskDir = path.join(worktreePath, "tasks", `T${taskId}`);
+  const currentBranch = git(worktreePath, ["branch", "--show-current"]).trim();
+  const parsed = parseTaskBranch(currentBranch);
+  const fleetSlug = parsed?.fleetSlug ?? "task";
+  const taskDir = path.join(worktreePath, taskEvidenceDir(taskId, fleetSlug, "external"));
   ensureDir(taskDir);
 
   const content = [
@@ -112,12 +127,14 @@ export function mergeTaskBranch(
   repoPath: string,
   taskId: string,
   parentTaskId?: string | null,
+  options: TaskSpaceOptions = {},
 ): void {
-  const branch = taskBranch(taskId);
+  const fleetSlug = options.fleetSlug ?? "task";
+  const branch = taskBranch(taskId, fleetSlug);
   if (!branchExists(repoPath, branch)) return;
 
-  const target = parentTaskId && branchExists(repoPath, taskBranch(parentTaskId))
-    ? taskBranch(parentTaskId)
+  const target = parentTaskId && branchExists(repoPath, taskBranch(parentTaskId, fleetSlug))
+    ? taskBranch(parentTaskId, fleetSlug)
     : "main";
 
   const current = git(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]).trim();
@@ -126,17 +143,14 @@ export function mergeTaskBranch(
   try {
     git(repoPath, ["merge", "--ff", branch, "-m", `Merge T${taskId}`]);
   } catch {
-    // If ff fails, allow non-ff merge
     try {
       git(repoPath, ["merge", "--no-ff", branch, "-m", `Merge T${taskId}`]);
     } catch {
-      // Conflict — abort and leave branch unmerged
       try { git(repoPath, ["merge", "--abort"]); } catch { /* already clean */ }
       console.warn(`[journal] Could not merge ${branch} into ${target}`);
     }
   }
 
-  // Restore original branch
   if (current !== target) {
     try { git(repoPath, ["checkout", current]); } catch { /* best effort */ }
   }
@@ -148,12 +162,15 @@ export function mergeTaskBranch(
 export function getJournalContent(
   repoPath: string,
   taskId: string,
+  options: TaskSpaceOptions = {},
 ): string | null {
-  const branch = taskBranch(taskId);
+  const fleetSlug = options.fleetSlug ?? "task";
+  const evidenceMode = options.evidenceMode ?? "external";
+  const branch = taskBranch(taskId, fleetSlug);
   if (!branchExists(repoPath, branch)) return null;
 
   try {
-    return git(repoPath, ["show", `${branch}:tasks/T${taskId}/journal.md`]);
+    return git(repoPath, ["show", `${branch}:${taskJournalFile(taskId, fleetSlug, evidenceMode)}`]);
   } catch {
     return null;
   }
@@ -161,31 +178,27 @@ export function getJournalContent(
 
 /**
  * Collect failure summaries from unmerged sibling task branches.
- * "Siblings" = branches matching task/T{id}* that haven't been merged into
- * the parent or main.
  */
 export function getFailureSummaries(
   repoPath: string,
   taskId: string,
+  options: TaskSpaceOptions = {},
 ): Array<{ taskId: string; content: string }> {
   const results: Array<{ taskId: string; content: string }> = [];
+  const fleetSlug = options.fleetSlug ?? "task";
+  const evidenceMode = options.evidenceMode ?? "external";
 
   try {
-    // List all task branches
-    const branchOutput = git(repoPath, ["branch", "--list", "task/T*", "--format=%(refname:short)"]);
+    const branchOutput = git(repoPath, ["branch", "--list", taskBranchPattern(fleetSlug), "--format=%(refname:short)"]);
     const branches = branchOutput.trim().split("\n").filter(Boolean);
 
     for (const branch of branches) {
-      // Extract task ID from branch name
-      const match = branch.match(/^task\/T(\d+)$/);
-      if (!match) continue;
-      const branchTaskId = match[1]!;
-      if (branchTaskId === taskId) continue; // skip self
+      const parsed = parseTaskBranch(branch);
+      if (!parsed || parsed.taskId === taskId) continue;
 
-      // Check if branch is unmerged (not reachable from main)
       try {
         git(repoPath, ["merge-base", "--is-ancestor", branch, "main"]);
-        continue; // Already merged, skip
+        continue;
       } catch {
         // Not merged — read failure summary
       }
@@ -193,10 +206,10 @@ export function getFailureSummaries(
       try {
         const content = git(repoPath, [
           "show",
-          `${branch}:tasks/T${branchTaskId}/failure-summary.md`,
+          `${branch}:${taskFailureSummaryFile(parsed.taskId, parsed.fleetSlug, evidenceMode)}`,
         ]);
         if (content.trim()) {
-          results.push({ taskId: branchTaskId, content });
+          results.push({ taskId: parsed.taskId, content });
         }
       } catch {
         // No failure summary on this branch
@@ -224,7 +237,7 @@ export function getBranchRef(
     try {
       parentCommit = git(repoPath, ["rev-parse", `${branch}^`]).trim();
     } catch {
-      parentCommit = commit; // Root commit has no parent
+      parentCommit = commit;
     }
     return { branch, commit, parentCommit };
   } catch {
@@ -232,13 +245,7 @@ export function getBranchRef(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-export function taskBranch(taskId: string): string {
-  return `task/T${taskId}`;
-}
+export { taskBranch } from "./taskspace.js";
 
 function branchExists(repoPath: string, branch: string): boolean {
   try {
@@ -249,7 +256,6 @@ function branchExists(repoPath: string, branch: string): boolean {
   }
 }
 
-/** Run a git command. */
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
     cwd,
@@ -263,12 +269,10 @@ function git(cwd: string, args: string[]): string {
   });
 }
 
-/** mkdir -p */
 function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-/** Write a file. */
 function writeFile(filePath: string, content: string): void {
   fs.writeFileSync(filePath, content);
 }

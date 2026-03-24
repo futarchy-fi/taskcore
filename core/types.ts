@@ -462,7 +462,7 @@ export interface ReviewPolicyMet extends BaseEvent {
 // Completion verification
 // ---------------------------------------------------------------------------
 
-export type ArtifactKind = "journal" | "code" | "pr";
+export type ArtifactKind = "journal" | "code" | "pr" | "file";
 
 export interface ArtifactEvidence {
   kind: ArtifactKind;
@@ -473,6 +473,8 @@ export interface ArtifactEvidence {
   aheadCount?: number | null;
   changedFiles?: string[];
   prUrl?: string | null;
+  path?: string;
+  sizeBytes?: number | null;
 }
 
 export interface CompletionVerification {

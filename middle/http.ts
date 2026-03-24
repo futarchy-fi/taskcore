@@ -34,7 +34,8 @@ import type {
 import { DEFAULT_ATTEMPT_BUDGETS } from "../core/types.js";
 import type { Config } from "./config.js";
 import { buildPrompt } from "./prompt.js";
-import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch, taskBranch } from "./journal.js";
+import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch } from "./journal.js";
+import { buildTaskSpaceMetadata, inheritTaskSpaceMetadata, resolveTaskSpace, taskBranch, taskEvidenceDir } from "./taskspace.js";
 import { agentRole, loadRegistry, validateMetadataRoles, type Registry } from "./registry.js";
 import { createWorktree, getWorktreePath } from "./worktree.js";
 import { verifyArtifacts } from "./finalize.js";
@@ -158,6 +159,14 @@ interface TaskCreateBody {
   repo?: string;
   baseBranch?: string;
   base_branch?: string;
+  fleetSlug?: string;
+  fleet_slug?: string;
+  fleetKey?: string;
+  fleet_key?: string;
+  fleetId?: string;
+  fleet_id?: string;
+  evidenceMode?: "external" | "inline";
+  evidence_mode?: "external" | "inline";
 }
 
 interface DecomposeBody {
@@ -447,15 +456,17 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
   let journalPath: string | null = null;
   let codeWorktree: string | null = null;
 
+  const taskSpace = resolveTaskSpace(task.metadata, config);
+
   try {
-    const jBranch = taskBranch(task.id);
+    const jBranch = taskBranch(task.id, taskSpace.fleetSlug);
     const jPath = getWorktreePath(config.worktreeBaseDir, task.id, "journal");
-    createTaskBranch(config.journalRepoPath, task.id, task.parentId);
+    createTaskBranch(config.journalRepoPath, task.id, task.parentId, taskSpace);
     if (!fs.existsSync(jPath)) {
       createWorktree(config.journalRepoPath, jPath, jBranch);
     }
     journalWorktree = jPath;
-    journalPath = `${path.join(jPath, "tasks", `T${task.id}`)}${path.sep}`;
+    journalPath = `${path.join(jPath, taskEvidenceDir(task.id, taskSpace.fleetSlug, taskSpace.evidenceMode))}${path.sep}`;
   } catch (err) {
     warnings.push(`journal worktree setup failed: ${String(err)}`);
   }
@@ -464,9 +475,9 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
   if (targetRepo) {
     try {
       const cPath = getWorktreePath(config.worktreeBaseDir, task.id, "code");
-      const codeBranch = `task/T${task.id}`;
+      const codeBranch = taskBranch(task.id, taskSpace.fleetSlug);
       // Child tasks inherit parent's code branch; root tasks fork from base_branch/main
-      const parentCodeBranch = task.parentId ? `task/T${task.parentId}` : null;
+      const parentCodeBranch = task.parentId ? taskBranch(task.parentId, taskSpace.fleetSlug) : null;
       const baseBranch = parentCodeBranch
         ?? (task.metadata["base_branch"] as string | undefined)
         ?? "main";
@@ -490,7 +501,8 @@ function ensureJournalWorktreeForTask(config: Config, task: Task): {
   if (!workspaces.journalWorktree) {
     throw new Error(`No journal worktree available for T${task.id}`);
   }
-  const taskDir = path.join(workspaces.journalWorktree, "tasks", `T${task.id}`);
+  const taskSpace = resolveTaskSpace(task.metadata, config);
+  const taskDir = path.join(workspaces.journalWorktree, taskEvidenceDir(task.id, taskSpace.fleetSlug, taskSpace.evidenceMode));
   fs.mkdirSync(taskDir, { recursive: true });
   return { journalWorktree: workspaces.journalWorktree, taskDir };
 }
@@ -809,10 +821,12 @@ function handleClaimTask(
 
     // The daemon owns worktree creation so the CLI can stay a pure HTTP client.
     const workspace = ensureTaskWorkspaces(config, updated);
-    const parentJournal = updated.parentId
-      ? getJournalContent(config.journalRepoPath, updated.parentId)
+    const updatedTaskSpace = resolveTaskSpace(updated.metadata, config);
+    const parentTask = updated.parentId ? core.getTask(updated.parentId) : null;
+    const parentJournal = parentTask
+      ? getJournalContent(config.journalRepoPath, parentTask.id, resolveTaskSpace(parentTask.metadata, config))
       : null;
-    const siblingFailures = getFailureSummaries(config.journalRepoPath, updated.id).map((entry) => ({
+    const siblingFailures = getFailureSummaries(config.journalRepoPath, updated.id, updatedTaskSpace).map((entry) => ({
       taskId: entry.taskId,
       content: truncateText(entry.content, 500),
     }));
@@ -1023,13 +1037,14 @@ function handleGetTaskJournal(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
-    const fromBranch = getJournalContent(config.journalRepoPath, taskId);
+    const taskSpace = resolveTaskSpace(task.metadata, config);
+    const fromBranch = getJournalContent(config.journalRepoPath, taskId, taskSpace);
     if (fromBranch !== null) {
       return { status: 200, body: { taskId, content: fromBranch } };
     }
 
     const journalWorktree = getWorktreePath(config.worktreeBaseDir, taskId, "journal");
-    const journalFile = path.join(journalWorktree, "tasks", `T${taskId}`, "journal.md");
+    const journalFile = path.join(journalWorktree, taskEvidenceDir(taskId, taskSpace.fleetSlug, taskSpace.evidenceMode), "journal.md");
     if (fs.existsSync(journalFile)) {
       return { status: 200, body: { taskId, content: fs.readFileSync(journalFile, "utf-8") } };
     }
@@ -1221,9 +1236,10 @@ function handleCreateTask(
     const taskId = nextTaskId(core);
     let parentId: TaskId | null = b.parentId ?? null;
     let rootId = taskId;
+    let parent: Task | null = null;
 
     if (parentId) {
-      const parent = core.getTask(parentId);
+      parent = core.getTask(parentId) ?? null;
       if (parent) {
         rootId = parent.rootId;
       }
@@ -1262,6 +1278,37 @@ function handleCreateTask(
 
     const hasPendingDeps = dependencies.some((d) => d.status === "pending");
 
+    const metadata: Record<string, unknown> = {
+      assignee,
+      reviewer,
+      consulted: b.consulted ?? null,
+      priority: b.priority ?? "medium",
+      informed: b.informed ?? null,
+      repo: b.repo ?? null,
+      base_branch: b.baseBranch ?? b.base_branch ?? null,
+      createdBy: "http-api",
+      createdAt: new Date().toISOString(),
+      // Phase 3 guardrail: auto-set planRequired for high/critical tasks
+      // unless explicitly opted out with planRequired: false
+      ...((b.priority === "critical" || b.priority === "high") &&
+        (b as unknown as Record<string, unknown>).planRequired !== false
+        ? { planRequired: true }
+        : {}),
+    };
+    if (parent) {
+      inheritTaskSpaceMetadata(parent, metadata, config);
+    }
+    if ("repo" in b) metadata["repo"] = b.repo ?? null;
+    if ("baseBranch" in b || "base_branch" in b) {
+      metadata["base_branch"] = b.baseBranch ?? b.base_branch ?? null;
+    }
+    Object.assign(metadata, buildTaskSpaceMetadata(config, metadata, {
+      fleetSlug: b.fleetSlug ?? b.fleet_slug,
+      fleetKey: b.fleetKey ?? b.fleet_key,
+      fleetId: b.fleetId ?? b.fleet_id,
+      evidenceMode: b.evidenceMode ?? b.evidence_mode,
+    }));
+
     const event: TaskCreated = {
       type: "TaskCreated",
       taskId,
@@ -1279,23 +1326,7 @@ function handleCreateTask(
         ? { required: true, attemptBudget: 3, isolationRules: [] }
         : null,
       skipAnalysis: b.skipAnalysis ?? false,
-      metadata: {
-        assignee,
-        reviewer,
-        consulted: b.consulted ?? null,
-        priority: b.priority ?? "medium",
-        informed: b.informed ?? null,
-        repo: b.repo ?? null,
-        base_branch: b.baseBranch ?? b.base_branch ?? null,
-        createdBy: "http-api",
-        createdAt: new Date().toISOString(),
-        // Phase 3 guardrail: auto-set planRequired for high/critical tasks
-        // unless explicitly opted out with planRequired: false
-        ...((b.priority === "critical" || b.priority === "high") &&
-          (b as unknown as Record<string, unknown>).planRequired !== false
-          ? { planRequired: true }
-          : {}),
-      },
+      metadata,
       source: { type: "middle", id: "daemon" },
     };
 
@@ -1674,8 +1705,9 @@ function mergeCodeBranch(config: Config, task: Task): void {
   const targetRepo = (task.metadata["repo"] as string | undefined) || config.defaultCodeRepo || undefined;
   if (!targetRepo) return;
   const parentId = task.parentId ?? (task.metadata["parentId"] as string | undefined) ?? null;
+  const taskSpace = resolveTaskSpace(task.metadata, config);
   try {
-    mergeTaskBranch(targetRepo, task.id, parentId);
+    mergeTaskBranch(targetRepo, task.id, parentId, { fleetSlug: taskSpace.fleetSlug });
   } catch (err) {
     console.warn(`[http] T${task.id} code branch merge failed (non-fatal):`, err);
   }
@@ -1683,7 +1715,7 @@ function mergeCodeBranch(config: Config, task: Task): void {
 
 /**
  * For root-level code tasks (no parent or parent has no repo),
- * create a GitHub PR from task/T{id} → baseBranch.
+ * create a GitHub PR from the fleet-aware task branch → baseBranch.
  * Stores PR URL in task metadata via a side-effect log (non-blocking).
  */
 function maybeCreatePr(config: Config, task: Task, core: Core): void {
@@ -1699,8 +1731,9 @@ function maybeCreatePr(config: Config, task: Task, core: Core): void {
     }
   }
 
-  const branch = taskBranch(task.id);
-  const baseBranch = (task.metadata["baseBranch"] as string | undefined) || "main";
+  const taskSpace = resolveTaskSpace(task.metadata, config);
+  const branch = taskBranch(task.id, taskSpace.fleetSlug);
+  const baseBranch = (task.metadata["base_branch"] as string | undefined) || "main";
   const title = `T${task.id}: ${task.title}`;
   const body = [
     `## Task ${task.id}`,
@@ -1760,7 +1793,6 @@ function applyDoneTransition(
       taskId: task.id,
       ts: ts + 1,
       stateRef: stateRef ?? defaultStateRef(),
-      source: { type: "agent", id: ctx.agentId },
     };
     const err = submitOrError(core, completed);
     if (err) return err;
@@ -1842,7 +1874,6 @@ function applyDoneTransition(
     taskId: task.id,
     ts: ts + 2,
     stateRef: stateRef ?? defaultStateRef(),
-    source: { type: "agent", id: ctx.agentId },
   };
   err = submitOrError(core, completed);
   if (err) return err;
@@ -1956,7 +1987,6 @@ function applyRejectTransition(
       whatWasLearned: "Reviewer rejected the submission. All review attempts exhausted.",
       artifactRef: null,
     },
-    source: { type: "agent", id: ctx.agentId },
   };
   err = submitOrError(core, failed);
   if (err) return err;
@@ -2537,6 +2567,7 @@ function handleDecomposeCommit(
 
       const parentPriority = (task.metadata["priority"] as string | undefined) ?? "medium";
       const metadata: Record<string, unknown> = {};
+      inheritTaskSpaceMetadata(task, metadata, config);
       if (child.assignee) metadata["assignee"] = child.assignee;
       if (child.reviewer) metadata["reviewer"] = child.reviewer;
       const childPriority = ("priority" in child ? (child as { priority?: string }).priority : undefined) ?? "medium";
@@ -2781,6 +2812,7 @@ function handleDecompose(
 
       const parentPriority = (task.metadata["priority"] as string | undefined) ?? "medium";
       const metadata: Record<string, unknown> = {};
+      inheritTaskSpaceMetadata(task, metadata, config);
       if (child.assignee) metadata["assignee"] = child.assignee;
       if (child.reviewer) metadata["reviewer"] = child.reviewer;
       const childPriority = ("priority" in child ? (child as { priority?: string }).priority : undefined) ?? "medium";

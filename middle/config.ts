@@ -1,6 +1,8 @@
 import { DEFAULT_ATTEMPT_BUDGETS } from "../core/types.js";
 import type { AttemptBudgetMaxInput } from "../core/types.js";
 
+export type EvidenceMode = "external" | "inline";
+
 function envInt(key: string, fallback: number): number {
   const v = process.env[key];
   if (v === undefined) return fallback;
@@ -10,6 +12,11 @@ function envInt(key: string, fallback: number): number {
 
 function envStr(key: string, fallback: string): string {
   return process.env[key] ?? fallback;
+}
+
+function envEvidenceMode(key: string, fallback: EvidenceMode): EvidenceMode {
+  const value = process.env[key];
+  return value === "inline" || value === "external" ? value : fallback;
 }
 
 export interface Config {
@@ -49,6 +56,14 @@ export interface Config {
   worktreeBaseDir: string;
   /** Default code repo path — used when task.metadata.repo is not set */
   defaultCodeRepo: string;
+  /** Short fleet namespace used in branch names and inline evidence paths */
+  fleetSlug: string;
+  /** Human-readable fleet identity recorded in task metadata */
+  fleetKey: string;
+  /** Stable fleet identifier recorded in task metadata */
+  fleetId: string;
+  /** Default evidence storage mode for new tasks */
+  defaultEvidenceMode: EvidenceMode;
 }
 
 export function loadConfig(): Config {
@@ -58,6 +73,9 @@ export function loadConfig(): Config {
   );
 
   const persistenceBackend = envStr("TASKCORE_BACKEND", "jsonl") as "jsonl" | "sqlite";
+  const fleetSlug = envStr("TASKCORE_FLEET_SLUG", "task");
+  const fleetKey = envStr("TASKCORE_FLEET_KEY", `local/${fleetSlug}`);
+  const fleetId = envStr("TASKCORE_FLEET_ID", fleetKey);
 
   return {
     port: envInt("ORCHESTRATOR_PORT", 18800),
@@ -90,5 +108,9 @@ export function loadConfig(): Config {
     ),
     worktreeBaseDir: envStr("WORKTREE_BASE_DIR", "/tmp/taskcore-worktrees"),
     defaultCodeRepo: envStr("DEFAULT_CODE_REPO", ""),
+    fleetSlug,
+    fleetKey,
+    fleetId,
+    defaultEvidenceMode: envEvidenceMode("TASKCORE_EVIDENCE_MODE", "external"),
   };
 }
