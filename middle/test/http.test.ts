@@ -144,7 +144,11 @@ function createCommitOnBranch(
   branch: string,
   fileName = "feature.txt",
 ): { branch: string; commit: string; parentCommit: string } {
-  execFileSync("git", ["checkout", "-b", branch], { cwd: repoPath, stdio: "ignore" });
+  if (refExists(repoPath, branch)) {
+    execFileSync("git", ["checkout", branch], { cwd: repoPath, stdio: "ignore" });
+  } else {
+    execFileSync("git", ["checkout", "-b", branch], { cwd: repoPath, stdio: "ignore" });
+  }
   fs.writeFileSync(path.join(repoPath, fileName), `${branch}\n`, "utf-8");
   execFileSync("git", ["add", fileName], { cwd: repoPath, stdio: "ignore" });
   execFileSync("git", ["commit", "-m", `work on ${branch}`], { cwd: repoPath, stdio: "ignore" });
@@ -1042,7 +1046,7 @@ describe("HTTP API", () => {
     assert.match(body.message, /real commit hash/i);
   });
 
-  test("status done preserves managed review approval stateRef through TaskCompleted", async () => {
+  test("status done without explicit stateRef derives managed review approval stateRef into TaskCompleted", async () => {
     const repoPath = path.join(tmpDir, "code-repo");
     initRepo(repoPath);
     const stateRef = createCommitOnBranch(repoPath, "ff-core/T1");
@@ -1083,6 +1087,8 @@ describe("HTTP API", () => {
       stateRef,
     });
     assert.equal(reviewRes.status, 200);
+    const advancedStateRef = createCommitOnBranch(repoPath, "ff-core/T1", "post-review.txt");
+    assert.notDeepEqual(advancedStateRef, stateRef);
 
     await request("POST", "/tasks/1/events", {
       type: "LeaseGranted",
@@ -1107,7 +1113,6 @@ describe("HTTP API", () => {
     const doneRes = await request("POST", "/tasks/1/status", {
       status: "done",
       evidence: "looks good",
-      stateRef,
     });
     assert.equal(doneRes.status, 200);
 

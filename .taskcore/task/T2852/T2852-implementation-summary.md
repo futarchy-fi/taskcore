@@ -1,9 +1,9 @@
 Implemented a regression test for the review-approval completion path.
 
-- Added `status done preserves managed review approval stateRef through TaskCompleted` to `middle/test/http.test.ts`.
-- The test creates a managed-repo task, submits it for review with a real `stateRef`, approves it, and asserts:
+- Added `status done without explicit stateRef derives managed review approval stateRef into TaskCompleted` to `middle/test/http.test.ts`.
+- The test creates a managed-repo task, submits it for review with a real `stateRef`, advances the task branch afterward, approves it without sending a second `stateRef`, and asserts:
   - task terminal state is `done`
-  - task `stateRef` matches the submitted commit evidence
+  - task `stateRef` still matches the submitted commit evidence, not the newer branch tip
   - `submittedStateRef` and `reviewDecisionStateRef` are preserved in metadata
   - the emitted `TaskCompleted` event carries the same `stateRef`
 

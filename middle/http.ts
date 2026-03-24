@@ -527,15 +527,29 @@ interface CommitEvidenceResolution {
   bypassed: boolean;
 }
 
+function metadataStateRef(task: Task, key: string): StateRef | null {
+  const value = task.metadata[key];
+  return hasRealStateRef(value as StateRef | null | undefined) ? value as StateRef : null;
+}
+
+function preferredApprovalStateRef(config: Config, task: Task): StateRef | null {
+  return metadataStateRef(task, "submittedStateRef") ?? deriveTaskStateRef(config, task);
+}
+
 function resolveCommitEvidence(
   config: Config,
   task: Task,
   action: string,
   stateRef?: StateRef,
   noCommitEvidence = false,
+  fallbackStateRef?: StateRef | null,
 ): CommitEvidenceResolution | RouteResult {
   if (hasRealStateRef(stateRef)) {
     return { stateRef, bypassed: false };
+  }
+
+  if (hasRealStateRef(fallbackStateRef)) {
+    return { stateRef: fallbackStateRef, bypassed: false };
   }
 
   if (managedRepoPath(task)) {
@@ -1996,7 +2010,18 @@ function applyDoneTransition(
   }
 
   const action = reviewApproval ? "approve review" : "complete task";
-  const commitEvidence = resolveCommitEvidence(config, task, action, stateRef, noCommitEvidence);
+  const implicitApprovalStateRef =
+    reviewApproval && !hasRealStateRef(stateRef)
+      ? preferredApprovalStateRef(config, task)
+      : null;
+  const commitEvidence = resolveCommitEvidence(
+    config,
+    task,
+    action,
+    stateRef,
+    noCommitEvidence,
+    implicitApprovalStateRef,
+  );
   if ("status" in commitEvidence) return commitEvidence;
 
   const evidenceErr = validateManagedCommitEvidence(task, config, commitEvidence.stateRef);
@@ -2004,6 +2029,7 @@ function applyDoneTransition(
 
   const effectiveStateRef =
     commitEvidence.stateRef ??
+    implicitApprovalStateRef ??
     deriveTaskStateRef(config, task) ??
     fallbackBypassedStateRef(task, config);
 
@@ -2012,7 +2038,7 @@ function applyDoneTransition(
     task,
     ts,
     task.phase === "review" ? "reviewDecisionStateRef" : null,
-    commitEvidence.stateRef,
+    hasRealStateRef(effectiveStateRef) ? effectiveStateRef : commitEvidence.stateRef,
     commitEvidence.bypassed,
     "recorded completion commit evidence",
   );
