@@ -95,11 +95,13 @@ export function writeFailureSummary(
   worktreePath: string,
   taskId: string,
   summary: { whatFailed: string; whatWasLearned: string },
+  options: TaskSpaceOptions = {},
 ): void {
   const currentBranch = git(worktreePath, ["branch", "--show-current"]).trim();
   const parsed = parseTaskBranch(currentBranch);
-  const fleetSlug = parsed?.fleetSlug ?? "task";
-  const taskDir = path.join(worktreePath, taskEvidenceDir(taskId, fleetSlug, "external"));
+  const fleetSlug = options.fleetSlug ?? parsed?.fleetSlug ?? "task";
+  const evidenceMode = options.evidenceMode ?? inferWorktreeEvidenceMode(worktreePath, taskId, fleetSlug);
+  const taskDir = path.join(worktreePath, taskEvidenceDir(taskId, fleetSlug, evidenceMode));
   ensureDir(taskDir);
 
   const content = [
@@ -246,6 +248,24 @@ export function getBranchRef(
 }
 
 export { taskBranch } from "./taskspace.js";
+
+function inferWorktreeEvidenceMode(
+  worktreePath: string,
+  taskId: string,
+  fleetSlug: string,
+): EvidenceMode {
+  const inlineJournal = path.join(worktreePath, taskJournalFile(taskId, fleetSlug, "inline"));
+  const externalJournal = path.join(worktreePath, taskJournalFile(taskId, fleetSlug, "external"));
+
+  if (fs.existsSync(inlineJournal) && !fs.existsSync(externalJournal)) return "inline";
+  if (fs.existsSync(externalJournal) && !fs.existsSync(inlineJournal)) return "external";
+
+  const inlineDir = path.join(worktreePath, taskEvidenceDir(taskId, fleetSlug, "inline"));
+  const externalDir = path.join(worktreePath, taskEvidenceDir(taskId, fleetSlug, "external"));
+  if (fs.existsSync(inlineDir) && !fs.existsSync(externalDir)) return "inline";
+
+  return "external";
+}
 
 function branchExists(repoPath: string, branch: string): boolean {
   try {

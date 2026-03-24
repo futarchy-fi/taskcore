@@ -59,6 +59,34 @@ test("createTaskBranch supports fleet-aware inline evidence paths", () => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
+test("writeFailureSummary respects inline task evidence paths", () => {
+  const script = [
+    'import * as fs from "node:fs";',
+    'import * as os from "node:os";',
+    'import * as path from "node:path";',
+    `import { initJournalRepo, createTaskBranch, writeFailureSummary, taskBranch } from ${JSON.stringify(journalModuleUrl)};`,
+    `import { createWorktree } from ${JSON.stringify(worktreeModuleUrl)};`,
+    'const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskcore-worktree-inline-failure-"));',
+    'const repoPath = path.join(tmpDir, "journal");',
+    'const worktreePath = path.join(tmpDir, "journal-T1");',
+    'initJournalRepo(repoPath);',
+    'createTaskBranch(repoPath, "1", null, { fleetSlug: "ff-core", evidenceMode: "inline" });',
+    'createWorktree(repoPath, worktreePath, taskBranch("1", "ff-core"));',
+    'writeFailureSummary(worktreePath, "1", { whatFailed: "demo failure", whatWasLearned: "inline mode must stay inline" });',
+    'const inlineFailure = path.join(worktreePath, ".taskcore", "ff-core", "T1", "failure-summary.md");',
+    'const externalFailure = path.join(worktreePath, "tasks", "T1", "failure-summary.md");',
+    'if (!fs.existsSync(inlineFailure)) throw new Error(`missing inline failure summary ${inlineFailure}`);',
+    'if (fs.existsSync(externalFailure)) throw new Error(`unexpected external failure summary ${externalFailure}`);',
+  ].join("\n");
+
+  const result = spawnSync(process.execPath, ["--import", "tsx", "-e", script], {
+    cwd: repoRoot,
+    encoding: "utf-8",
+  });
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
 test("createWorktree falls back to repo HEAD when start point is missing", () => {
   const script = [
     'import { execFileSync } from "node:child_process";',
