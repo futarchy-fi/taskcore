@@ -1,8 +1,8 @@
 import * as http from "node:http";
+import * as https from "node:https";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { execSync } from "node:child_process";
 import type { Core } from "../core/index.js";
 import type {
   AgentContext,
@@ -35,9 +35,9 @@ import type {
 import { DEFAULT_ATTEMPT_BUDGETS } from "../core/types.js";
 import type { Config } from "./config.js";
 import { buildPrompt } from "./prompt.js";
-import { commitJournal, createTaskBranch, getFailureSummaries, getJournalContent, mergeTaskBranch, taskBranch } from "./journal.js";
+import { commitJournal, createTaskBranch, getBranchRef, getFailureSummaries, getJournalContent, mergeTaskBranch, taskBranch } from "./journal.js";
 import { agentRole, loadRegistry, validateMetadataRoles, type Registry } from "./registry.js";
-import { ensureWorktree, getWorktreePath, removeWorktree, writeTaskContext } from "./worktree.js";
+import { createWorktree, getWorktreePath } from "./worktree.js";
 import { verifyArtifacts } from "./finalize.js";
 import { createOrFindPr } from "./github.js";
 
@@ -264,7 +264,7 @@ const EVENT_EMOJI: Record<string, string> = {
   PhaseTransition: "➡️",
   DecompositionCreated: "🔀",
   ReviewVerdictSubmitted: "📋",
-  ReviewPolicyMet: "✅",
+  // ReviewPolicyMet: silenced — verdict shown by ReviewVerdictSubmitted
   TaskCompleted: "✅",
   TaskFailed: "❌",
   TaskExhausted: "💤",
@@ -276,16 +276,20 @@ const EVENT_EMOJI: Record<string, string> = {
 
 // Events that are too noisy or internal to broadcast
 const SILENT_EVENTS = new Set([
-  "LeaseExpired", "LeaseExtended", "AgentStarted", "AgentExited",
+  "LeaseExtended", "AgentStarted", "AgentExited",
   "CostReported", "WaitRequested", "WaitResolved", "DependencySatisfied",
   "RetryScheduled", "BackoffExpired", "ChildCostRecovered",
   "CheckpointTriggered", "CheckpointCreated", "StateReverted",
   "MetadataUpdated", "TaskReparented",
+  "CompletionVerificationRecorded", // redundant with TaskCompleted
+  "ReviewPolicyMet",               // redundant with ReviewVerdictSubmitted
 ]);
 
 function broadcastTransition(core: Core, event: Event): void {
-  if (!STATUS_GROUP_CHAT_ID || !TELEGRAM_BOT_TOKEN) return;
+  try {
+  if (!STATUS_GROUP_CHAT_ID || !TELEGRAM_BOT_TOKEN) { console.log(`[broadcast] SKIP: no creds (group=${!!STATUS_GROUP_CHAT_ID} token=${!!TELEGRAM_BOT_TOKEN})`); return; }
   if (SILENT_EVENTS.has(event.type)) return;
+  console.log(`[broadcast] processing ${event.type} T${event.taskId}`);
 
   const task = core.getTask(event.taskId);
   const title = task ? task.title.slice(0, 60) : `T${event.taskId}`;
@@ -305,12 +309,22 @@ function broadcastTransition(core: Core, event: Event): void {
     }
     case "LeaseReleased": {
       const lr = event as LeaseReleased;
-      msg = `🔓 ${tid} released: ${escapeHtml(lr.reason)} (${escapeHtml(title)})`;
+      const lrAgent = (lr as any).agentContext?.agentId || (task?.metadata?.["claimedBy"] as string | undefined) || "";
+      const lrStr = lrAgent ? `<b>${escapeHtml(lrAgent)}</b> ` : "";
+      msg = `🔓 ${lrStr}${tid} released: ${escapeHtml(lr.reason)} (${escapeHtml(title)})`;
+      break;
+    }
+    case "LeaseExpired": {
+      const le = event as { agentContext?: { agentId?: string } } & Event;
+      const expAgent = le.agentContext?.agentId ? `<b>${escapeHtml(le.agentContext.agentId)}</b> ` : "";
+      msg = `⏰ ${expAgent}${tid} lease expired (${escapeHtml(title)})`;
       break;
     }
     case "PhaseTransition": {
       const pt = event as PhaseTransition;
-      msg = `➡️ ${tid} → ${pt.to.phase}.${pt.to.condition} (${escapeHtml(title)})`;
+      const ptAgentId = pt.agentContext?.agentId || (pt as any).agentId || (task?.metadata?.["claimedBy"] as string | undefined) || (task?.metadata?.["assignee"] as string | undefined) || "";
+      const ptAgent = ptAgentId ? `<b>${escapeHtml(ptAgentId)}</b> ` : "";
+      msg = `➡️ ${ptAgent}${tid} ${pt.from.phase} → ${pt.to.phase} (${escapeHtml(title)})`;
       break;
     }
     case "DecompositionCreated": {
@@ -324,8 +338,7 @@ function broadcastTransition(core: Core, event: Event): void {
       break;
     }
     case "ReviewPolicyMet":
-      msg = `✅ ${tid} review passed (${escapeHtml(title)})`;
-      break;
+      return; // silent — ReviewVerdictSubmitted already shows the verdict
     case "TaskCompleted":
       msg = `✅ ${tid} completed (${escapeHtml(title)})`;
       break;
@@ -334,33 +347,60 @@ function broadcastTransition(core: Core, event: Event): void {
       msg = `❌ ${tid} failed: ${escapeHtml(tf.reason.slice(0, 80))} (${escapeHtml(title)})`;
       break;
     }
-    case "TaskExhausted":
-      msg = `💤 ${tid} exhausted budget (${escapeHtml(title)})`;
-      break;
-    case "TaskBlocked": {
-      const tb = event as TaskBlocked;
-      msg = `🚫 ${tid} blocked: ${escapeHtml(tb.reason.slice(0, 80))} (${escapeHtml(title)})`;
+    case "TaskExhausted": {
+      const teAgent = (event as any).agentContext?.agentId || (task?.metadata?.["claimedBy"] as string | undefined) || "";
+      const teStr = teAgent ? `<b>${escapeHtml(teAgent)}</b> ` : "";
+      msg = `💤 ${teStr}${tid} exhausted budget (${escapeHtml(title)})`;
       break;
     }
-    case "TaskCanceled":
-      msg = `🗑️ ${tid} canceled (${escapeHtml(title)})`;
+    case "TaskBlocked": {
+      const tb = event as TaskBlocked;
+      const tbAgent = (tb as any).agentContext?.agentId || (task?.metadata?.["claimedBy"] as string | undefined) || "";
+      const tbAgentStr = tbAgent ? `<b>${escapeHtml(tbAgent)}</b> ` : "";
+      msg = `🚫 ${tbAgentStr}${tid} blocked: ${escapeHtml(tb.reason.slice(0, 80))} (${escapeHtml(title)})`;
       break;
-    case "TaskRevived":
-      msg = `🔄 ${tid} revived (${escapeHtml(title)})`;
+    }
+    case "TaskCanceled": {
+      const tcAgent = (event as any).agentContext?.agentId || (task?.metadata?.["claimedBy"] as string | undefined) || "";
+      const tcStr = tcAgent ? `<b>${escapeHtml(tcAgent)}</b> ` : "";
+      msg = `🗑️ ${tcStr}${tid} canceled (${escapeHtml(title)})`;
       break;
-    case "BudgetIncreased":
-      msg = `💰 ${tid} budget increased (${escapeHtml(title)})`;
+    }
+    case "TaskRevived": {
+      const trAgent = (event as any).agentContext?.agentId || (task?.metadata?.["claimedBy"] as string | undefined) || "";
+      const trStr = trAgent ? `<b>${escapeHtml(trAgent)}</b> ` : "";
+      msg = `🔄 ${trStr}${tid} revived (${escapeHtml(title)})`;
       break;
+    }
+    case "BudgetIncreased": {
+      const bi = event as BudgetIncreased;
+      const biAgent = (bi.source?.id && bi.source.id !== "daemon") ? bi.source.id : ((task?.metadata?.["claimedBy"] as string | undefined) || "");
+      const biStr = biAgent ? `<b>${escapeHtml(biAgent)}</b> ` : "";
+      msg = `💰 ${biStr}${tid} budget increased (${escapeHtml(title)})`;
+      break;
+    }
     default:
       msg = `📌 ${tid} ${event.type} (${escapeHtml(title)})`;
       break;
   }
 
-  fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: STATUS_GROUP_CHAT_ID, text: msg, parse_mode: "HTML" }),
-  }).catch(() => {});
+  const payload = JSON.stringify({ chat_id: STATUS_GROUP_CHAT_ID, text: msg, parse_mode: "HTML" });
+  const { execFile } = require("node:child_process");
+  execFile("curl", [
+    "-s", "-4", "--max-time", "10",
+    "-H", "Content-Type: application/json",
+    "-d", payload,
+    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+  ], (err: any, stdout: string) => {
+    if (err) {
+      console.warn(`[broadcast] curl error: ${err.message} for ${event.type} T${event.taskId}`);
+    } else {
+      const ok = stdout.includes('"ok":true');
+      if (ok) console.log(`[broadcast] OK: ${event.type} T${event.taskId}`);
+      else console.warn(`[broadcast] FAIL: ${stdout.slice(0, 100)} for ${event.type} T${event.taskId}`);
+    }
+  });
+  } catch (e: any) { console.error(`[broadcast] CRASH: ${e.message} for ${event.type} T${event.taskId}`); }
 }
 
 function escapeHtml(text: string): string {
@@ -423,6 +463,35 @@ function defaultStateRef(): StateRef {
   return { branch: "main", commit: "0000000", parentCommit: "0000000" };
 }
 
+function normalizeRepo(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function hasRealStateRef(value: StateRef | null | undefined): value is StateRef {
+  return typeof value?.branch === "string" && value.branch.trim().length > 0
+    && typeof value.commit === "string" && value.commit.trim().length > 0
+    && typeof value.parentCommit === "string" && value.parentCommit.trim().length > 0
+    && value.commit !== "0000000";
+}
+
+function metadataStateRef(task: Task, key: string): StateRef | null {
+  const value = task.metadata[key];
+  return hasRealStateRef(value as StateRef | null | undefined) ? value as StateRef : null;
+}
+
+function deriveTaskStateRef(config: Config, task: Task): StateRef | null {
+  const explicitRepo = normalizeRepo(task.metadata["repo"]);
+  const repoPath = explicitRepo ?? normalizeRepo(config.defaultCodeRepo);
+  if (!repoPath) return null;
+  return getBranchRef(repoPath, taskBranch(task.id));
+}
+
+function preferredApprovalStateRef(config: Config, task: Task): StateRef | null {
+  return metadataStateRef(task, "submittedStateRef") ?? deriveTaskStateRef(config, task);
+}
+
 function truncateText(input: string, maxChars: number): string {
   if (input.length <= maxChars) return input;
   return `${input.slice(0, maxChars)}\n... (truncated, ${input.length - maxChars} chars omitted)`;
@@ -452,7 +521,9 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
     const jBranch = taskBranch(task.id);
     const jPath = getWorktreePath(config.worktreeBaseDir, task.id, "journal");
     createTaskBranch(config.journalRepoPath, task.id, task.parentId);
-    ensureWorktree(config.journalRepoPath, jPath, jBranch);
+    if (!fs.existsSync(jPath)) {
+      createWorktree(config.journalRepoPath, jPath, jBranch);
+    }
     journalWorktree = jPath;
     journalPath = `${path.join(jPath, "tasks", `T${task.id}`)}${path.sep}`;
   } catch (err) {
@@ -469,7 +540,9 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
       const baseBranch = parentCodeBranch
         ?? (task.metadata["base_branch"] as string | undefined)
         ?? "main";
-      ensureWorktree(targetRepo, cPath, codeBranch, baseBranch);
+      if (!fs.existsSync(cPath)) {
+        createWorktree(targetRepo, cPath, codeBranch, baseBranch);
+      }
       codeWorktree = cPath;
     } catch (err) {
       warnings.push(`code worktree setup failed: ${String(err)}`);
@@ -477,41 +550,6 @@ function ensureTaskWorkspaces(config: Config, task: Task): {
   }
 
   return { journalWorktree, journalPath, codeWorktree, warnings };
-}
-
-function writeWorkspaceTaskContext(
-  task: Task,
-  workspaces: {
-    journalWorktree: string | null;
-    journalPath: string | null;
-    codeWorktree: string | null;
-  },
-  sessionId: string,
-  fenceToken: number,
-  claimedAt: number,
-): void {
-  const roots = [workspaces.journalWorktree, workspaces.codeWorktree].filter((root): root is string => !!root);
-  if (roots.length === 0 || !workspaces.journalPath) return;
-
-  writeTaskContext({
-    taskId: task.id,
-    phase: task.phase,
-    fenceToken,
-    sessionId,
-    journalPath: workspaces.journalPath,
-    codeWorktree: workspaces.codeWorktree,
-    claimedAt,
-    reviewNotes: [],
-  }, roots);
-}
-
-function cleanupTaskWorkspaces(config: Config, task: Task): void {
-  removeWorktree(config.journalRepoPath, getWorktreePath(config.worktreeBaseDir, task.id, "journal"));
-
-  const targetRepo = (task.metadata["repo"] as string | undefined) || config.defaultCodeRepo || undefined;
-  if (!targetRepo) return;
-
-  removeWorktree(targetRepo, getWorktreePath(config.worktreeBaseDir, task.id, "code"));
 }
 
 function ensureJournalWorktreeForTask(config: Config, task: Task): {
@@ -744,11 +782,15 @@ function handleClaimTask(
       return { status: 409, body: { error: "terminal_task", message: `Task ${taskId} is terminal` } };
     }
 
-    const agentId = typeof b.agentId === "string" && b.agentId.trim().length > 0
-      ? b.agentId.trim()
-      : typeof b.agent === "string" && b.agent.trim().length > 0
-      ? b.agent.trim()
-      : "unknown";
+    const requestedAgentId = typeof b.agentId === "string"
+      ? b.agentId
+      : typeof b.agent === "string"
+      ? b.agent
+      : null;
+    if (requestedAgentId !== null && requestedAgentId.trim().length === 0) {
+      return { status: 400, body: { error: "invalid_agent_id", message: "agentId must be non-empty." } };
+    }
+    const agentId = requestedAgentId?.trim() || "unknown";
 
     const fenceToken = task.currentFenceToken + 1;
     const sessionId = crypto.randomUUID();
@@ -777,12 +819,12 @@ function handleClaimTask(
       if (task.phase === "review") {
         const reviewer = task.metadata["reviewer"] as string | undefined;
         if (reviewer && agentRole(reviewer) !== claimRole) {
-          return { status: 403, body: { error: "role_mismatch", message: `Task ${taskId} is assigned to a different agent for review. Use --force to override.` } };
+          return { status: 403, body: { error: "role_mismatch", message: `Task ${taskId} reviewer is "${reviewer}", not "${agentId}". Use --force to override.` } };
         }
       } else {
         const assignee = task.metadata["assignee"] as string | undefined;
         if (assignee && agentRole(assignee) !== claimRole) {
-          return { status: 403, body: { error: "role_mismatch", message: `Task ${taskId} is assigned to a different agent. Use --force to override.` } };
+          return { status: 403, body: { error: "role_mismatch", message: `Task ${taskId} assignee is "${assignee}", not "${agentId}". Use --force to override.` } };
         }
       }
     }
@@ -841,7 +883,6 @@ function handleClaimTask(
 
     // The daemon owns worktree creation so the CLI can stay a pure HTTP client.
     const workspace = ensureTaskWorkspaces(config, updated);
-    writeWorkspaceTaskContext(updated, workspace, sessionId, fenceToken, now);
     const parentJournal = updated.parentId
       ? getJournalContent(config.journalRepoPath, updated.parentId)
       : null;
@@ -1004,8 +1045,11 @@ function handleListTasks(
       assignee: t.metadata["assignee"] ?? null,
       reviewer: t.metadata["reviewer"] ?? null,
       priority: t.metadata["priority"] ?? "medium",
+      activeAgent: t.leasedTo,
+      leaseExpiresAt: t.leaseExpiresAt,
       createdAt: t.createdAt,
       updatedAt: t.updatedAt,
+      updatedAtMs: t.updatedAt,
     }));
 
     return { status: 200, body: { tasks: summaries } };
@@ -1058,16 +1102,16 @@ function handleGetTaskJournal(
 
     const fromBranch = getJournalContent(config.journalRepoPath, taskId);
     if (fromBranch !== null) {
-      return { status: 200, body: { taskId, content: fromBranch, hasJournal: true } };
+      return { status: 200, body: { taskId, content: fromBranch } };
     }
 
     const journalWorktree = getWorktreePath(config.worktreeBaseDir, taskId, "journal");
     const journalFile = path.join(journalWorktree, "tasks", `T${taskId}`, "journal.md");
     if (fs.existsSync(journalFile)) {
-      return { status: 200, body: { taskId, content: fs.readFileSync(journalFile, "utf-8"), hasJournal: true } };
+      return { status: 200, body: { taskId, content: fs.readFileSync(journalFile, "utf-8") } };
     }
 
-    return { status: 200, body: { taskId, content: "", hasJournal: false } };
+    return { status: 200, body: { taskId, content: "" } };
   };
 }
 
@@ -1156,67 +1200,17 @@ function handleReviewContext(
       return { status: 404, body: { error: "not_found", message: `Task ${taskId} not found` } };
     }
 
-    // Assignee evidence from PhaseTransition to review
-    const events = core.getEvents(taskId);
-    let assigneeEvidence: string | null = null;
-    for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i] as unknown as Record<string, unknown>;
-      if (ev["type"] === "PhaseTransition") {
-        const to = ev["to"] as { phase: string } | undefined;
-        if (to?.phase === "review" && typeof ev["reason"] === "string") {
-          assigneeEvidence = ev["reason"] as string;
-          break;
-        }
-      }
-    }
-    if (!assigneeEvidence) {
-      assigneeEvidence = (task.metadata["evidence"] as string | undefined) ?? null;
-    }
-
-    // Journal content
-    const journalContent = getJournalContent(config.journalRepoPath, taskId);
-
-    // Code diff
-    const targetRepo = task.metadata["repo"] as string | undefined;
-    let codeDiff: string | null = null;
-    const repoDir = targetRepo || config.workspaceDir;
-    try {
-      const branch = `task/T${taskId}`;
-      const diff = execSync(
-        `git diff main...${branch} -- . 2>/dev/null || git log --oneline --all --grep="^T${taskId}" --format="%H" 2>/dev/null | head -1`,
-        { cwd: repoDir, encoding: "utf-8", timeout: 10_000 },
-      ).trim();
-      if (diff) codeDiff = diff;
-    } catch { /* no diff available */ }
-
-    // Previous review rounds
-    const reviewState = task.reviewState ?? null;
-    const previousVerdicts = reviewState?.verdicts ?? [];
-
-    // Failure summaries from siblings
-    const failureSummaries = getFailureSummaries(config.journalRepoPath, taskId);
+    const notes = Array.isArray(task.metadata["review_notes"])
+      ? task.metadata["review_notes"]
+      : [];
 
     return {
       status: 200,
       body: {
         taskId,
-        title: task.title,
-        description: task.description,
-        priority: task.metadata["priority"],
-        assignee: task.metadata["assignee"],
-        reviewer: task.metadata["reviewer"],
         phase: task.phase,
-        condition: task.condition,
-        assigneeEvidence,
-        journalContent,
-        codeDiff: codeDiff ? (codeDiff.length > 10000 ? codeDiff.slice(0, 10000) + "\n... (truncated)" : codeDiff) : null,
-        reviewState: {
-          round: reviewState?.round ?? 0,
-          status: reviewState?.status ?? "none",
-          verdicts: previousVerdicts,
-        },
-        reviewConfig: task.reviewConfig,
-        siblingFailures: failureSummaries.slice(0, 20),
+        text: buildPrompt(core, taskId, "review", config),
+        notes,
       },
     };
   };
@@ -1450,10 +1444,10 @@ function handleStatusUpdate(
         return applyDoneTransition(core, config, task, fenceToken, ctx, now, b.evidence, b.stateRef);
 
       case "reject":
-        return applyRejectTransition(core, config, task, fenceToken, ctx, now, b.evidence);
+        return applyRejectTransition(core, task, fenceToken, ctx, now, b.evidence);
 
       case "blocked":
-        return applyBlockedTransition(core, config, task, now, b.blocker ?? b.evidence ?? "No reason provided", ctx);
+        return applyBlockedTransition(core, task, now, b.blocker ?? b.evidence ?? "No reason provided", ctx);
 
       case "pending":
         return applyChangesRequestedTransition(core, task, fenceToken, ctx, now, b.evidence);
@@ -1465,7 +1459,7 @@ function handleStatusUpdate(
         return applyDecomposeTransition(core, task, fenceToken, ctx, now);
 
       case "cancel":
-        return applyCancelTransition(core, config, task, now, b.evidence, ctx);
+        return applyCancelTransition(core, task, now, b.evidence, ctx);
 
       default:
         return { status: 400, body: { error: "unknown_status", message: `Unknown status: ${b.status}` } };
@@ -1568,6 +1562,7 @@ function handleBudgetIncrease(
       attemptBudgetIncrease?: Partial<AttemptBudgetMaxInput>;
       costBudgetIncrease?: number;
       reason?: string;
+      agentId?: string;
     };
 
     const task = core.getTask(taskId);
@@ -1584,6 +1579,7 @@ function handleBudgetIncrease(
       return { status: 400, body: { error: "missing_reason", message: "reason is required" } };
     }
 
+    const budgetAgentId = typeof b.agentId === "string" ? b.agentId.trim() : "";
     const event: BudgetIncreased = {
       type: "BudgetIncreased",
       taskId,
@@ -1591,7 +1587,7 @@ function handleBudgetIncrease(
       attemptBudgetIncrease: b.attemptBudgetIncrease ?? null,
       costBudgetIncrease: b.costBudgetIncrease ?? 0,
       reason,
-      source: { type: "middle", id: "daemon" },
+      source: { type: budgetAgentId ? "agent" : "middle", id: budgetAgentId || "daemon" },
     };
 
     const err = submitOrError(core, event);
@@ -1815,9 +1811,17 @@ function applyDoneTransition(
   evidence?: string,
   stateRef?: StateRef,
 ): RouteResult {
+  const implicitReviewApprovalStateRef =
+    !hasRealStateRef(stateRef) && task.phase === "review"
+      ? preferredApprovalStateRef(config, task)
+      : null;
+  const effectiveStateRef = hasRealStateRef(stateRef)
+    ? stateRef
+    : implicitReviewApprovalStateRef ?? deriveTaskStateRef(config, task) ?? defaultStateRef();
+
   if (task.phase === "execution" && task.condition === "active" && task.reviewConfig === null) {
     // Verify artifacts before allowing completion
-    const verification = verifyArtifacts(task, config);
+    const verification = verifyArtifacts(task, config, effectiveStateRef);
     const verificationEvent: CompletionVerificationRecorded = {
       type: "CompletionVerificationRecorded",
       taskId: task.id,
@@ -1842,7 +1846,8 @@ function applyDoneTransition(
       type: "TaskCompleted",
       taskId: task.id,
       ts: ts + 1,
-      stateRef: stateRef ?? defaultStateRef(),
+      stateRef: effectiveStateRef,
+      source: { type: "agent", id: ctx.agentId },
     };
     const err = submitOrError(core, completed);
     if (err) return err;
@@ -1850,7 +1855,6 @@ function applyDoneTransition(
     notifyInformed(task, "✅ Done");
     mergeCodeBranch(config, task);
     maybeCreatePr(config, task, core);
-    cleanupTaskWorkspaces(config, task);
 
     return {
       status: 200,
@@ -1869,7 +1873,7 @@ function applyDoneTransition(
   }
 
   // Verify artifacts before allowing completion (review path)
-  const verification = verifyArtifacts(task, config);
+  const verification = verifyArtifacts(task, config, effectiveStateRef);
   const verificationEvent: CompletionVerificationRecorded = {
     type: "CompletionVerificationRecorded",
     taskId: task.id,
@@ -1924,7 +1928,8 @@ function applyDoneTransition(
     type: "TaskCompleted",
     taskId: task.id,
     ts: ts + 2,
-    stateRef: stateRef ?? defaultStateRef(),
+    stateRef: effectiveStateRef,
+    source: { type: "agent", id: ctx.agentId },
   };
   err = submitOrError(core, completed);
   if (err) return err;
@@ -1932,7 +1937,6 @@ function applyDoneTransition(
   notifyInformed(task, "✅ Done");
   mergeCodeBranch(config, task);
   maybeCreatePr(config, task, core);
-  cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
@@ -1943,7 +1947,6 @@ function applyDoneTransition(
 /** reject: review.active → failed */
 function applyRejectTransition(
   core: Core,
-  config: Config,
   task: Task,
   fenceToken: number,
   ctx: AgentContext,
@@ -2040,12 +2043,12 @@ function applyRejectTransition(
       whatWasLearned: "Reviewer rejected the submission. All review attempts exhausted.",
       artifactRef: null,
     },
+    source: { type: "agent", id: ctx.agentId },
   };
   err = submitOrError(core, failed);
   if (err) return err;
 
   notifyInformed(task, "❌ Rejected (final)", evidence ?? "Rejected by reviewer — all attempts exhausted");
-  cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
@@ -2056,7 +2059,6 @@ function applyRejectTransition(
 /** blocked: any active state → TaskBlocked */
 function applyBlockedTransition(
   core: Core,
-  config: Config,
   task: Task,
   ts: number,
   blocker: string,
@@ -2085,7 +2087,6 @@ function applyBlockedTransition(
   if (err) return err;
 
   notifyInformed(task, "🚫 Blocked", blocker);
-  cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
@@ -2098,7 +2099,6 @@ function applyBlockedTransition(
 /** cancel: any non-terminal state -> TaskCanceled */
 function applyCancelTransition(
   core: Core,
-  config: Config,
   task: Task,
   ts: number,
   evidence?: string,
@@ -2115,7 +2115,6 @@ function applyCancelTransition(
 
   const err = submitOrError(core, canceled);
   if (err) return err;
-  cleanupTaskWorkspaces(config, task);
 
   return {
     status: 200,
@@ -2988,8 +2987,11 @@ function collectAttentionTasks(core: Core): {
       (t) =>
         !t.terminal &&
         t.condition === "active" &&
-        t.leaseExpiresAt !== null &&
-        t.leaseExpiresAt <= now,
+        (
+          t.leaseExpiresAt === null ||
+          (typeof t.leasedTo !== "string" || t.leasedTo.trim().length === 0) ||
+          t.leaseExpiresAt <= now
+        ),
     )
     .map(toSummary);
 
