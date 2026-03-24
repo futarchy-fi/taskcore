@@ -69,8 +69,9 @@ export function createTaskBranch(
   const taskDir = path.join(repoPath, taskEvidenceDir(taskId, fleetSlug, evidenceMode));
   ensureDir(taskDir);
   writeFile(path.join(taskDir, "journal.md"), `# T${taskId} Journal\n`);
-  git(repoPath, ["add", "--", toGitPath(repoPath, taskDir)]);
-  git(repoPath, ["commit", "-m", `T${taskId}: init journal`]);
+  const gitTaskDir = toGitPath(repoPath, taskDir);
+  git(repoPath, ["add", "--", gitTaskDir]);
+  git(repoPath, commitArgs(`T${taskId}: init journal`, [gitTaskDir]));
 
   git(repoPath, ["checkout", "main"]);
 }
@@ -97,7 +98,7 @@ export function commitJournal(
     addArgs.push(".");
   }
   git(worktreePath, addArgs);
-  git(worktreePath, ["commit", "-m", `T${taskId}: ${message}`]);
+  git(worktreePath, commitArgs(`T${taskId}: ${message}`, gitPaths));
 }
 
 /**
@@ -318,6 +319,11 @@ function toGitPath(cwd: string, entry: string): string {
   if (!path.isAbsolute(entry)) return entry;
   const relative = path.relative(cwd, entry);
   return relative || ".";
+}
+
+function commitArgs(message: string, gitPaths: string[]): string[] {
+  if (gitPaths.length === 0) return ["commit", "-m", message];
+  return ["commit", "-m", message, "--only", "--", ...gitPaths];
 }
 
 function branchExists(repoPath: string, branch: string): boolean {

@@ -87,6 +87,42 @@ test("writeFailureSummary respects inline task evidence paths", () => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
+test("commitJournal keeps pre-staged unrelated files out of inline evidence commits", () => {
+  const script = [
+    'import { execFileSync } from "node:child_process";',
+    'import * as fs from "node:fs";',
+    'import * as os from "node:os";',
+    'import * as path from "node:path";',
+    `import { commitJournal, initJournalRepo, createTaskBranch, taskBranch } from ${JSON.stringify(journalModuleUrl)};`,
+    `import { createWorktree } from ${JSON.stringify(worktreeModuleUrl)};`,
+    'const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskcore-worktree-inline-staged-"));',
+    'const repoPath = path.join(tmpDir, "journal");',
+    'const worktreePath = path.join(tmpDir, "journal-T1");',
+    'initJournalRepo(repoPath);',
+    'createTaskBranch(repoPath, "1", null, { fleetSlug: "ff-core", evidenceMode: "inline" });',
+    'createWorktree(repoPath, worktreePath, taskBranch("1", "ff-core"));',
+    'const taskDir = path.join(worktreePath, ".taskcore", "ff-core", "T1");',
+    'const journalFile = path.join(taskDir, "journal.md");',
+    'const unrelatedFile = path.join(worktreePath, "unrelated.txt");',
+    'fs.writeFileSync(unrelatedFile, "keep staged\\n", "utf-8");',
+    'execFileSync("git", ["add", "unrelated.txt"], { cwd: worktreePath, stdio: "ignore" });',
+    'fs.appendFileSync(journalFile, "\\ninline journal update\\n", "utf-8");',
+    'commitJournal(worktreePath, "1", "journal update", [taskDir]);',
+    'const committed = execFileSync("git", ["show", "--name-only", "--format=", "HEAD"], { cwd: worktreePath, encoding: "utf-8" }).trim().split("\\n").filter(Boolean);',
+    'if (committed.includes("unrelated.txt")) throw new Error(`unexpected unrelated file in commit: ${committed.join(",")}`);',
+    'if (!committed.includes(path.join(".taskcore", "ff-core", "T1", "journal.md"))) throw new Error(`journal.md missing from commit: ${committed.join(",")}`);',
+    'const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: worktreePath, encoding: "utf-8" }).trim().split("\\n").filter(Boolean);',
+    'if (!staged.includes("unrelated.txt")) throw new Error(`unrelated file should stay staged: ${staged.join(",")}`);',
+  ].join("\n");
+
+  const result = spawnSync(process.execPath, ["--import", "tsx", "-e", script], {
+    cwd: repoRoot,
+    encoding: "utf-8",
+  });
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
 test("createWorktree falls back to repo HEAD when start point is missing", () => {
   const script = [
     'import { execFileSync } from "node:child_process";',
