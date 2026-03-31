@@ -18,6 +18,15 @@ function hasBlockingBeforeStartDeps(task: Task): boolean {
   );
 }
 
+/**
+ * Determines whether a task is eligible for dispatch. A task is dispatchable
+ * when it is non-terminal, in the "ready" condition, has no unresolved
+ * blocking before-start dependencies, has remaining attempt budget, and has
+ * remaining cost budget.
+ *
+ * @param task - The task to evaluate.
+ * @returns `true` if the task can be dispatched for work.
+ */
 export function isDispatchable(task: Task): boolean {
   if (task.terminal !== null || task.phase === null || task.condition === null) {
     return false;
@@ -43,6 +52,13 @@ export function isDispatchable(task: Task): boolean {
   return true;
 }
 
+/**
+ * Returns all dispatchable tasks in the system, sorted by creation time
+ * (oldest first) with task id as a tiebreaker.
+ *
+ * @param state - The current system state.
+ * @returns An ordered array of tasks eligible for dispatch.
+ */
 export function getDispatchableTasks(state: SystemState): Task[] {
   return Object.values(state.tasks)
     .filter((task) => isDispatchable(task))
@@ -54,12 +70,27 @@ export function getDispatchableTasks(state: SystemState): Task[] {
     });
 }
 
+/**
+ * Returns all non-terminal tasks that match the given phase and condition.
+ *
+ * @param state - The current system state.
+ * @param phase - The phase to filter by (e.g. "analysis", "execution").
+ * @param condition - The condition to filter by (e.g. "ready", "active").
+ * @returns An array of matching tasks.
+ */
 export function getTasksByState(state: SystemState, phase: Phase, condition: Condition): Task[] {
   return Object.values(state.tasks).filter(
     (task) => task.phase === phase && task.condition === condition && task.terminal === null,
   );
 }
 
+/**
+ * Returns the immediate child tasks of the specified task.
+ *
+ * @param state - The current system state.
+ * @param taskId - The id of the parent task.
+ * @returns An array of child tasks, or an empty array if the task has no children or does not exist.
+ */
 export function getChildren(state: SystemState, taskId: TaskId): Task[] {
   const task = state.tasks[taskId];
   if (!task) {
@@ -70,6 +101,14 @@ export function getChildren(state: SystemState, taskId: TaskId): Task[] {
     .filter((child): child is Task => child !== undefined);
 }
 
+/**
+ * Walks the parent chain from the given task and returns all ancestor tasks,
+ * ordered from immediate parent to root.
+ *
+ * @param state - The current system state.
+ * @param taskId - The id of the task whose ancestors to retrieve.
+ * @returns An array of ancestor tasks from nearest to farthest.
+ */
 export function getAncestors(state: SystemState, taskId: TaskId): Task[] {
   const ancestors: Task[] = [];
   let current = state.tasks[taskId];
@@ -86,6 +125,13 @@ export function getAncestors(state: SystemState, taskId: TaskId): Task[] {
   return ancestors;
 }
 
+/**
+ * Builds a dependency graph from the current system state, collecting all
+ * inter-task dependency edges.
+ *
+ * @param state - The current system state.
+ * @returns A {@link DependencyGraph} containing all task nodes and dependency edges.
+ */
 export function getDependencyGraph(state: SystemState): DependencyGraph {
   const edges: DependencyGraphEdge[] = [];
 
@@ -122,6 +168,14 @@ function subtreeDepth(state: SystemState, taskId: TaskId): number {
   return maxDepth + 1;
 }
 
+/**
+ * Computes the critical path from the given root task by greedily following
+ * the child with the deepest subtree at each level.
+ *
+ * @param state - The current system state.
+ * @param rootTaskId - The id of the root task to start from.
+ * @returns An ordered array of task ids forming the critical path from root to leaf.
+ */
 export function getCriticalPath(state: SystemState, rootTaskId: TaskId): TaskId[] {
   const path: TaskId[] = [];
   let current = state.tasks[rootTaskId];
