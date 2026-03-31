@@ -419,6 +419,16 @@ function validateCommonTaskRules(task: Task, event: Event): ValidationError | nu
   return null;
 }
 
+/**
+ * Validates an event against the current system state, enforcing lifecycle rules,
+ * phase transition legality, fence token consistency, budget limits, and source
+ * permissions. Returns a {@link ValidationError} if the event is invalid, or
+ * `null` if it passes all checks.
+ *
+ * @param state - The current system state containing all tasks.
+ * @param event - The event to validate.
+ * @returns A validation error describing the first rule violation, or `null` if valid.
+ */
 export function validateEvent(state: SystemState, event: Event): ValidationError | null {
   if (event.type === "TaskCreated") {
     return validateTaskCreated(state, event);
@@ -887,6 +897,14 @@ export function validateEvent(state: SystemState, event: Event): ValidationError
   }
 }
 
+/**
+ * Validates an array of decomposition child specifications for uniqueness of
+ * task ids before creation. Returns a {@link ValidationError} if duplicate
+ * child ids are found, or `null` if all ids are unique.
+ *
+ * @param children - The child specifications to validate.
+ * @returns A validation error if duplicate child ids exist, or `null` if valid.
+ */
 export function validateChildrenForCreation(children: DecompositionChildSpec[]): ValidationError | null {
   const ids = children.map((child) => child.taskId);
   const dup = duplicateIds(ids);
