@@ -1053,6 +1053,15 @@ function applyUnchecked(state: SystemState, event: Event): void {
   }
 }
 
+/**
+ * Validates and applies a single event to the system state, returning an
+ * updated state snapshot together with any emitted side-effects.
+ *
+ * @param state - Current system state snapshot (not mutated).
+ * @param event - The event to validate and apply.
+ * @returns A `Result` containing the new state and emitted events on success,
+ *          or a `ValidationError` on failure.
+ */
 export function reduce(state: SystemState, event: Event): Result<ReduceResult, ValidationError> {
   const validation = validateEvent(state, event);
   if (validation) {
@@ -1071,6 +1080,14 @@ export function reduce(state: SystemState, event: Event): Result<ReduceResult, V
   };
 }
 
+/**
+ * Replays a sequence of events from an empty initial state, producing the
+ * resulting system state. Stops on the first validation error.
+ *
+ * @param events - Ordered array of events to replay.
+ * @returns A `Result` containing the rebuilt `SystemState` on success,
+ *          or a `ValidationError` if any event fails validation.
+ */
 export function replay(events: Event[]): Result<SystemState, ValidationError> {
   let state = createInitialState();
   for (const event of events) {
@@ -1083,6 +1100,13 @@ export function replay(events: Event[]): Result<SystemState, ValidationError> {
   return { ok: true, value: state };
 }
 
+/**
+ * Returns the remaining cost budget available for a task, accounting for
+ * consumed costs and child allocations.
+ *
+ * @param task - The task whose remaining cost to compute.
+ * @returns The non-negative remaining cost budget.
+ */
 export function getRemainingCost(task: Task): number {
   return computeCostRemaining(task.cost);
 }
