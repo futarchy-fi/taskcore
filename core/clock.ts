@@ -37,13 +37,29 @@ function childrenCompleteReady(state: SystemState, task: Task): { allTerminal: b
   return { allTerminal: true, anyDone };
 }
 
+/**
+ * Scans system state and emits time-driven events such as lease expirations,
+ * backoff completions, dependency satisfaction, and child task lifecycle transitions.
+ */
 export class CoreClock {
   private readonly sourceId: string;
 
+  /**
+   * @param sourceId - Identifier included in the `source` field of emitted events.
+   */
   public constructor(sourceId = "core-clock") {
     this.sourceId = sourceId;
   }
 
+  /**
+   * Iterates over all tasks in `state` and returns events that are due at the
+   * given timestamp. Returned events are sorted by timestamp, then task ID,
+   * then event type.
+   *
+   * @param state - Current snapshot of all tasks and their relationships.
+   * @param now - Reference timestamp (defaults to `Date.now()`).
+   * @returns Array of due events, deterministically sorted.
+   */
   public collectDueEvents(state: SystemState, now = Date.now()): Event[] {
     const due: Event[] = [];
 
