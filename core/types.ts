@@ -1,24 +1,39 @@
+/** Unique identifier for a task. */
 export type TaskId = string;
+/** Unique identifier for an agent. */
 export type AgentId = string;
+/** Unique identifier for a session. */
 export type SessionId = string;
+/** Unique identifier for a checkpoint. */
 export type CheckpointId = string;
+/** Unique identifier for a dependency link. */
 export type DependencyId = string;
+/** Unix-epoch millisecond timestamp. */
 export type Timestamp = number;
+/** Duration in milliseconds. */
 export type Duration = number;
 
+/** Lifecycle phase a task passes through in order. */
 export type Phase = "analysis" | "decomposition" | "execution" | "review";
+/** Within-phase readiness condition of a task. */
 export type Condition = "ready" | "active" | "waiting" | "retryWait" | "exhausted";
+/** Terminal (final) outcome of a task. */
 export type Terminal = "done" | "failed" | "blocked" | "canceled";
 
+/** All valid phases in lifecycle order. */
 export const PHASES: readonly Phase[] = ["analysis", "decomposition", "execution", "review"];
+/** All valid within-phase conditions. */
 export const CONDITIONS: readonly Condition[] = ["ready", "active", "waiting", "retryWait", "exhausted"];
+/** All valid terminal outcomes. */
 export const TERMINALS: readonly Terminal[] = ["done", "failed", "blocked", "canceled"];
 
+/** Per-phase attempt counter tracking used vs maximum allowed attempts. */
 export interface AttemptBudget {
   used: number;
   max: number;
 }
 
+/** Attempt budgets for every lifecycle phase. */
 export interface AttemptBudgets {
   analysis: AttemptBudget;
   decomposition: AttemptBudget;
@@ -26,6 +41,7 @@ export interface AttemptBudgets {
   review: AttemptBudget;
 }
 
+/** Input shape for specifying maximum attempts per phase (used omitted, defaults to 0). */
 export interface AttemptBudgetMaxInput {
   analysis: { max: number };
   decomposition: { max: number };
@@ -33,6 +49,7 @@ export interface AttemptBudgetMaxInput {
   review: { max: number };
 }
 
+/** Default maximum attempt budgets applied when creating a new task. */
 export const DEFAULT_ATTEMPT_BUDGETS: AttemptBudgetMaxInput = {
   analysis: { max: 4 },
   decomposition: { max: 3 },
@@ -40,6 +57,7 @@ export const DEFAULT_ATTEMPT_BUDGETS: AttemptBudgetMaxInput = {
   review: { max: 6 },
 };
 
+/** Cost accounting for a task: tracks allocation, consumption, and child cost flows. */
 export interface CostBudget {
   allocated: number;
   consumed: number;
@@ -47,6 +65,7 @@ export interface CostBudget {
   childRecovered: number;
 }
 
+/** A dependency link from one task to another entity. */
 export interface Dependency {
   id: DependencyId;
   type: "task" | "consultation" | "ack" | "external";
@@ -56,12 +75,14 @@ export interface Dependency {
   status: "pending" | "fulfilled" | "timed_out" | "skipped";
 }
 
+/** Git-like pointer to a specific state (branch + commit). */
 export interface StateRef {
   branch: string;
   commit: string;
   parentCommit: string;
 }
 
+/** Reference to a saved checkpoint with its state and context. */
 export interface CheckpointRef {
   id: CheckpointId;
   stateRef: StateRef;
@@ -71,6 +92,7 @@ export interface CheckpointRef {
   condition: Condition;
 }
 
+/** Record of a decomposition approach and its outcome. */
 export interface ApproachRecord {
   version: number;
   description: string;
@@ -79,6 +101,7 @@ export interface ApproachRecord {
   failureSummary: string | null;
 }
 
+/** Structured summary of why a task or approach failed, for learning propagation. */
 export interface FailureSummary {
   childId: TaskId | null;
   approach: string;
@@ -87,17 +110,20 @@ export interface FailureSummary {
   artifactRef: StateRef | null;
 }
 
+/** Rule excluding specific context from a child's view during review. */
 export interface IsolationRule {
   exclude: string;
   reason: string;
 }
 
+/** Configuration for whether and how review is conducted on a task. */
 export interface ReviewConfig {
   required: boolean;
   attemptBudget: number;
   isolationRules: IsolationRule[];
 }
 
+/** A single reviewer's verdict for one review round. */
 export interface ReviewVerdict {
   reviewer: AgentId;
   round: number;
@@ -105,29 +131,35 @@ export interface ReviewVerdict {
   reasoning: string;
 }
 
+/** Aggregate review state tracking rounds, verdicts, and consensus status. */
 export interface ReviewState {
   round: number;
   verdicts: ReviewVerdict[];
   status: "collecting" | "consensus" | "escalated";
 }
 
+/** Wait state caused by an unresolved dependency. */
 export interface DependencyWaitState {
   dependencyId: DependencyId;
   returnPhase: Phase;
   returnCondition: Condition;
 }
 
+/** Wait state caused by sequential sibling ordering. */
 export interface SiblingTurnWaitState {
   kind: "sibling_turn";
   parentId: TaskId;
 }
 
+/** Discriminated union of reasons a task may be in a waiting condition. */
 export type WaitState = DependencyWaitState | SiblingTurnWaitState;
 
+/** Type guard: returns true if `ws` is a sibling-turn wait. */
 export function isSiblingTurnWait(ws: WaitState): ws is SiblingTurnWaitState {
   return "kind" in ws && ws.kind === "sibling_turn";
 }
 
+/** Type guard: returns true if `ws` is a dependency wait. */
 export function isDependencyWait(ws: WaitState): ws is DependencyWaitState {
   return "dependencyId" in ws;
 }
@@ -136,6 +168,7 @@ export function isDependencyWait(ws: WaitState): ws is DependencyWaitState {
 // Sequential coordination
 // ---------------------------------------------------------------------------
 
+/** Coordination state for sequential child execution within a parent task. */
 export interface SequentialCoordination {
   mode: "legacy_parallel" | "sequential_children";
   reviewBetweenChildren: boolean;
@@ -145,6 +178,7 @@ export interface SequentialCoordination {
   lastCompletedChildId: TaskId | null;
 }
 
+/** The central domain entity — a unit of work that progresses through phases toward a terminal state. */
 export interface Task {
   id: TaskId;
   title: string;
@@ -203,6 +237,7 @@ export interface Task {
   metadata: Record<string, unknown>;
 }
 
+/** Snapshot of the agent session that produced an event or action. */
 export interface AgentContext {
   sessionId: SessionId;
   agentId: AgentId;
@@ -211,17 +246,20 @@ export interface AgentContext {
   modelId: string;
 }
 
+/** Origin descriptor attached to every event (core clock, middle layer, agent, or human). */
 export interface EventSource {
   type: "core" | "middle" | "agent" | "human";
   id: string;
 }
 
+/** Common fields shared by all event types. */
 export interface BaseEvent {
   type: string;
   taskId: TaskId;
   ts: Timestamp;
 }
 
+/** Emitted when a new task is created. */
 export interface TaskCreated extends BaseEvent {
   type: "TaskCreated";
   title: string;
@@ -239,6 +277,7 @@ export interface TaskCreated extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when an agent is granted an exclusive lease on a task. */
 export interface LeaseGranted extends BaseEvent {
   type: "LeaseGranted";
   fenceToken: number;
@@ -251,6 +290,7 @@ export interface LeaseGranted extends BaseEvent {
   agentContext: AgentContext;
 }
 
+/** Emitted by the core clock when a task's lease times out. */
 export interface LeaseExpired extends BaseEvent {
   type: "LeaseExpired";
   fenceToken: number;
@@ -258,6 +298,7 @@ export interface LeaseExpired extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when an agent voluntarily releases its lease on a task. */
 export interface LeaseReleased extends BaseEvent {
   type: "LeaseReleased";
   fenceToken: number;
@@ -267,6 +308,7 @@ export interface LeaseReleased extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when an active lease's timeout is extended. */
 export interface LeaseExtended extends BaseEvent {
   type: "LeaseExtended";
   fenceToken: number;
@@ -281,6 +323,7 @@ export interface AgentStarted extends BaseEvent {
   agentContext: AgentContext;
 }
 
+/** Emitted when an agent process exits (normally or abnormally). */
 export interface AgentExited extends BaseEvent {
   type: "AgentExited";
   fenceToken: number;
@@ -289,6 +332,7 @@ export interface AgentExited extends BaseEvent {
   agentContext: AgentContext;
 }
 
+/** Emitted when an agent reports cost consumption against a task's budget. */
 export interface CostReported extends BaseEvent {
   type: "CostReported";
   fenceToken: number;
@@ -296,6 +340,7 @@ export interface CostReported extends BaseEvent {
   source: EventSource;
 }
 
+/** Reason codes for phase/condition transitions within a task. */
 export type PhaseTransitionReason =
   | "decision_execute"
   | "decision_decompose"
@@ -311,6 +356,7 @@ export type PhaseTransitionReason =
   | "children_complete"
   | "child_review_due";
 
+/** Emitted when a task transitions between phases or conditions. */
 export interface PhaseTransition extends BaseEvent {
   type: "PhaseTransition";
   from: { phase: Phase; condition: Condition };
@@ -321,6 +367,7 @@ export interface PhaseTransition extends BaseEvent {
   agentContext: AgentContext;
 }
 
+/** Emitted when an agent requests to wait on a dependency before resuming. */
 export interface WaitRequested extends BaseEvent {
   type: "WaitRequested";
   fenceToken: number;
@@ -330,6 +377,7 @@ export interface WaitRequested extends BaseEvent {
   agentContext: AgentContext;
 }
 
+/** Emitted when a previously requested wait is resolved (fulfilled, timed out, or redirected). */
 export interface WaitResolved extends BaseEvent {
   type: "WaitResolved";
   dependencyId: DependencyId;
@@ -340,6 +388,7 @@ export interface WaitResolved extends BaseEvent {
   summary?: FailureSummary;
 }
 
+/** Emitted when a task dependency is satisfied by the depended-on task reaching a terminal state. */
 export interface DependencySatisfied extends BaseEvent {
   type: "DependencySatisfied";
   dependencyId: DependencyId;
@@ -347,6 +396,7 @@ export interface DependencySatisfied extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when a task is scheduled for retry after a failure with a backoff delay. */
 export interface RetryScheduled extends BaseEvent {
   type: "RetryScheduled";
   fenceToken: number;
@@ -356,12 +406,14 @@ export interface RetryScheduled extends BaseEvent {
   attemptNumber: number;
 }
 
+/** Emitted by the core clock when a task's retry backoff period has elapsed. */
 export interface BackoffExpired extends BaseEvent {
   type: "BackoffExpired";
   phase: Phase;
   source: EventSource;
 }
 
+/** Specification for a child task within a decomposition. */
 export interface DecompositionChildSpec {
   taskId: TaskId;
   title: string;
@@ -374,6 +426,7 @@ export interface DecompositionChildSpec {
   metadata?: Record<string, unknown>;
 }
 
+/** Emitted when a task is decomposed into child tasks. */
 export interface DecompositionCreated extends BaseEvent {
   type: "DecompositionCreated";
   fenceToken: number;
@@ -385,6 +438,7 @@ export interface DecompositionCreated extends BaseEvent {
   coordinationMode?: { mode: "sequential_children"; reviewBetweenChildren: boolean } | null;
 }
 
+/** Emitted when a child task is activated in sequential coordination. */
 export interface ChildActivated extends BaseEvent {
   type: "ChildActivated";
   parentId: TaskId;
@@ -396,11 +450,13 @@ export interface ChildActivated extends BaseEvent {
 // Child review decisions (Phase 3: parent mediation)
 // ---------------------------------------------------------------------------
 
+/** Parent's decision after reviewing a completed sequential child. */
 export type ChildReviewDecision =
   | "continue_next_child"
   | "redecompose_remaining"
   | "stop_children";
 
+/** Emitted when a parent submits its review decision for a completed sequential child. */
 export interface ChildReviewDecisionSubmitted extends BaseEvent {
   type: "ChildReviewDecisionSubmitted";
   childId: TaskId;
@@ -410,6 +466,7 @@ export interface ChildReviewDecisionSubmitted extends BaseEvent {
   agentContext: AgentContext;
 }
 
+/** Emitted when unused cost budget is recovered from a terminal child back to its parent. */
 export interface ChildCostRecovered extends BaseEvent {
   type: "ChildCostRecovered";
   childId: TaskId;
@@ -417,12 +474,14 @@ export interface ChildCostRecovered extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when a checkpoint child reaches a terminal state, waking the parent. */
 export interface CheckpointTriggered extends BaseEvent {
   type: "CheckpointTriggered";
   childId: TaskId;
   source: EventSource;
 }
 
+/** Emitted when a state checkpoint is saved for a task. */
 export interface CheckpointCreated extends BaseEvent {
   type: "CheckpointCreated";
   checkpointId: CheckpointId;
@@ -432,6 +491,7 @@ export interface CheckpointCreated extends BaseEvent {
   condition: Condition;
 }
 
+/** Emitted when a task's state is reverted to a previous checkpoint. */
 export interface StateReverted extends BaseEvent {
   type: "StateReverted";
   revertTo: CheckpointId;
@@ -441,6 +501,7 @@ export interface StateReverted extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when a reviewer submits a verdict for a task's review round. */
 export interface ReviewVerdictSubmitted extends BaseEvent {
   type: "ReviewVerdictSubmitted";
   fenceToken: number;
@@ -451,6 +512,7 @@ export interface ReviewVerdictSubmitted extends BaseEvent {
   agentContext: AgentContext;
 }
 
+/** Emitted when the review policy reaches a consensus outcome. */
 export interface ReviewPolicyMet extends BaseEvent {
   type: "ReviewPolicyMet";
   outcome: "approved" | "changes_requested" | "escalated";
@@ -462,8 +524,10 @@ export interface ReviewPolicyMet extends BaseEvent {
 // Completion verification
 // ---------------------------------------------------------------------------
 
+/** Category of artifact that can serve as completion evidence. */
 export type ArtifactKind = "journal" | "code" | "pr" | "file";
 
+/** Evidence of a produced artifact used during completion verification. */
 export interface ArtifactEvidence {
   kind: ArtifactKind;
   path?: string;
@@ -477,6 +541,7 @@ export interface ArtifactEvidence {
   prUrl?: string | null;
 }
 
+/** Result of verifying whether a task's claimed completion is backed by artifacts. */
 export interface CompletionVerification {
   passed: boolean;
   reason: string;
@@ -484,16 +549,19 @@ export interface CompletionVerification {
   evidence: ArtifactEvidence[];
 }
 
+/** Emitted when a completion verification result is recorded on a task. */
 export interface CompletionVerificationRecorded extends BaseEvent {
   type: "CompletionVerificationRecorded";
   verification: CompletionVerification;
 }
 
+/** Emitted when a task reaches the "done" terminal state. */
 export interface TaskCompleted extends BaseEvent {
   type: "TaskCompleted";
   stateRef: StateRef;
 }
 
+/** Emitted when a task reaches the "failed" terminal state. */
 export interface TaskFailed extends BaseEvent {
   type: "TaskFailed";
   reason: "budget_exhausted" | "cost_exhausted" | "review_rejected";
@@ -501,6 +569,7 @@ export interface TaskFailed extends BaseEvent {
   summary: FailureSummary;
 }
 
+/** Emitted by the core clock when a task's attempt or cost budget is exhausted. */
 export interface TaskExhausted extends BaseEvent {
   type: "TaskExhausted";
   reason: "budget_exhausted" | "cost_exhausted";
@@ -508,6 +577,7 @@ export interface TaskExhausted extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when a task's attempt or cost budget is increased (e.g. by a human or parent). */
 export interface BudgetIncreased extends BaseEvent {
   type: "BudgetIncreased";
   attemptBudgetIncrease: Partial<AttemptBudgetMaxInput> | null;
@@ -516,6 +586,7 @@ export interface BudgetIncreased extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when a task reaches the "blocked" terminal state. */
 export interface TaskBlocked extends BaseEvent {
   type: "TaskBlocked";
   reason: string;
@@ -524,12 +595,14 @@ export interface TaskBlocked extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when a task is canceled (parent redecomposition, manual, or dependency failure). */
 export interface TaskCanceled extends BaseEvent {
   type: "TaskCanceled";
   reason: "parent_redecomposed" | "manual" | "dependency_failed";
   source: EventSource;
 }
 
+/** Emitted when a terminal task is revived back into an active phase. */
 export interface TaskRevived extends BaseEvent {
   type: "TaskRevived";
   phase: Phase;
@@ -538,6 +611,7 @@ export interface TaskRevived extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when a task is moved to a different parent (and possibly a different root). */
 export interface TaskReparented extends BaseEvent {
   type: "TaskReparented";
   oldParentId: TaskId | null;
@@ -547,6 +621,7 @@ export interface TaskReparented extends BaseEvent {
   source: EventSource;
 }
 
+/** Emitted when arbitrary key-value metadata is patched on a task. */
 export interface MetadataUpdated extends BaseEvent {
   type: "MetadataUpdated";
   patch: Record<string, unknown>;
@@ -554,6 +629,7 @@ export interface MetadataUpdated extends BaseEvent {
   source: EventSource;
 }
 
+/** Discriminated union of all event types in the system. */
 export type Event =
   | TaskCreated
   | LeaseGranted
@@ -589,19 +665,23 @@ export type Event =
   | TaskReparented
   | MetadataUpdated;
 
+/** String literal union of all event type discriminators. */
 export type EventType = Event["type"];
 
+/** Wraps an event with its global sequence number for ordering. */
 export interface EventEnvelope {
   sequence: number;
   event: Event;
 }
 
+/** Complete in-memory state of the task system (all tasks + event log). */
 export interface SystemState {
   tasks: Record<TaskId, Task>;
   events: EventEnvelope[];
   sequence: number;
 }
 
+/** Structured error returned when event validation fails. */
 export interface ValidationError {
   code: string;
   message: string;
@@ -610,13 +690,16 @@ export interface ValidationError {
   details?: Record<string, unknown>;
 }
 
+/** Rust-style result type: either a success value or an error. */
 export type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
 
+/** Output of reducing an event: the updated state plus any side-effect events emitted. */
 export interface ReduceResult {
   state: SystemState;
   emitted: Event[];
 }
 
+/** Edge in the task dependency graph. */
 export interface DependencyGraphEdge {
   fromTaskId: TaskId;
   dependencyId: DependencyId;
@@ -626,11 +709,13 @@ export interface DependencyGraphEdge {
   status: Dependency["status"];
 }
 
+/** Graph of inter-task dependency relationships. */
 export interface DependencyGraph {
   nodes: TaskId[];
   edges: DependencyGraphEdge[];
 }
 
+/** Recursive tree node for visualizing the task decomposition hierarchy. */
 export interface SearchTreeNode {
   taskId: TaskId;
   title: string;
@@ -641,6 +726,7 @@ export interface SearchTreeNode {
   children: SearchTreeNode[];
 }
 
+/** Cost breakdown for a single task within a cost summary. */
 export interface CostSummaryEntry {
   taskId: TaskId;
   allocated: number;
@@ -648,6 +734,7 @@ export interface CostSummaryEntry {
   remaining: number;
 }
 
+/** Aggregate cost summary for a root task and all its descendants. */
 export interface CostSummary {
   rootTaskId: TaskId;
   allocated: number;
@@ -656,6 +743,7 @@ export interface CostSummary {
   entries: CostSummaryEntry[];
 }
 
+/** A persisted snapshot of system state at a given sequence number. */
 export interface SnapshotRow {
   sequence: number;
   state: SystemState;
@@ -680,6 +768,7 @@ export interface Persistence {
   resetSequence?(sequence: number): void;
 }
 
+/** Configuration options for initializing the core engine. */
 export interface CoreOptions {
   dbPath: string;
   eventLogDir?: string;
@@ -689,10 +778,12 @@ export interface CoreOptions {
   invariantChecks?: boolean;
 }
 
+/** Compute the effective remaining cost budget: allocated minus consumed minus child-allocated plus child-recovered. */
 export function computeCostRemaining(cost: CostBudget): number {
   return cost.allocated - cost.consumed - cost.childAllocated + cost.childRecovered;
 }
 
+/** Create a fresh {@link AttemptBudgets} from max-only input, initializing all `used` counters to 0. */
 export function cloneAttemptBudgets(input: AttemptBudgetMaxInput): AttemptBudgets {
   return {
     analysis: { used: 0, max: input.analysis.max },
@@ -702,10 +793,12 @@ export function cloneAttemptBudgets(input: AttemptBudgetMaxInput): AttemptBudget
   };
 }
 
+/** Returns true if the task has reached any terminal state. */
 export function isTerminalTask(task: Task): boolean {
   return task.terminal !== null;
 }
 
+/** Create an empty system state with no tasks and sequence starting at 0. */
 export function createInitialState(): SystemState {
   return {
     tasks: {},
